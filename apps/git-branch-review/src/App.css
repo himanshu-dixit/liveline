@@ -1,7 +1,7 @@
 :root {
-  font-family: "Inter", "SF Pro Display", "Segoe UI", sans-serif;
+  font-family: "DM Sans", "SF Pro Display", "Segoe UI", sans-serif;
   color: #ebedf0;
-  background: #060708;
+  background: #0c0c0c;
   font-size: 14px;
   line-height: 1.45;
   font-weight: 400;
@@ -20,9 +20,8 @@ body {
   margin: 0;
   min-width: 320px;
   background:
-    radial-gradient(circle at top, rgba(255, 255, 255, 0.035), transparent 16%),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.015), transparent 22%),
-    #060708;
+    radial-gradient(circle at top, rgba(126, 154, 98, 0.08), transparent 22%),
+    linear-gradient(180deg, #141518 0%, #16181b 46%, #181a1d 100%);
 }
 
 button,
@@ -71,8 +70,8 @@ a {
 .review-empty-state {
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 10px;
-  background: rgba(10, 11, 12, 0.98);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.015);
+  background: #191b1f;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
 }
 
 .hero {
@@ -133,8 +132,8 @@ a {
   padding: 0 9px;
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 999px;
-  background: #0f1113;
-  color: #cfd4db;
+  background: #202329;
+  color: #d7d9dc;
   font-size: 0.79rem;
 }
 
@@ -149,8 +148,8 @@ a {
 .result-card {
   padding: 12px;
   border-radius: 8px;
-  background: #0c0d10;
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: #1f2125;
+  border: 1px solid rgba(255, 255, 255, 0.05);
 }
 
 .meta-card code,
@@ -200,7 +199,7 @@ a {
   padding: 10px 11px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #08090b;
+  background: #15171b;
   color: #f2f4f6;
 }
 
@@ -219,8 +218,8 @@ a {
 .repo-picker input:focus,
 .line-comment-editor textarea:focus {
   outline: none;
-  border-color: rgba(146, 187, 255, 0.4);
-  box-shadow: 0 0 0 1px rgba(146, 187, 255, 0.16);
+  border-color: rgba(154, 201, 75, 0.5);
+  box-shadow: 0 0 0 1px rgba(154, 201, 75, 0.18);
 }
 
 .compare-form button,
@@ -234,21 +233,33 @@ a {
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
   color: #f7f8fa;
-  background: #111317;
+  background: #1b1d22;
 }
 
 .compare-form button,
 .compare-submit {
-  background: #eceff3;
-  border-color: rgba(236, 239, 243, 0.28);
-  color: #090a0b;
+  background: #3d5123;
+  border-color: rgba(144, 182, 90, 0.24);
+  color: #eef4e5;
 }
 
 .secondary-button,
 .inline-review-toggle,
 .review-pill,
 .comment-delete {
-  background: #101216;
+  background: #1f2126;
+}
+
+.compare-form button:hover,
+.compare-submit:hover {
+  background: #475d29;
+}
+
+.secondary-button:hover,
+.inline-review-toggle:hover,
+.review-pill:hover,
+.comment-delete:hover {
+  background: #24272d;
 }
 
 .inline-review-toggle,
@@ -260,9 +271,9 @@ a {
 
 .inline-review-toggle.is-reviewed,
 .review-pill.is-reviewed {
-  border-color: rgba(77, 214, 138, 0.32);
-  background: rgba(19, 72, 46, 0.9);
-  color: #d8ffe7;
+  border-color: rgba(89, 165, 114, 0.28);
+  background: #203126;
+  color: #d9f2e0;
 }
 
 .compare-form button:disabled,
@@ -280,21 +291,21 @@ a {
 }
 
 .error {
-  background: rgba(97, 37, 37, 0.34);
+  background: #2a1d1f;
   color: #ffc2c2;
-  border: 1px solid rgba(255, 108, 108, 0.18);
+  border: 1px solid rgba(255, 108, 108, 0.14);
 }
 
 .empty-state {
-  background: #0c0e11;
+  background: #181b1f;
   color: #98a0ab;
   border: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .info {
-  background: rgba(26, 79, 55, 0.26);
-  color: #a8e7c4;
-  border: 1px solid rgba(80, 190, 128, 0.16);
+  background: #1d2b22;
+  color: #afdcbc;
+  border: 1px solid rgba(80, 190, 128, 0.12);
 }
 
 .setup-summary-grid,
@@ -314,50 +325,35 @@ a {
   flex: 1;
 }
 
-.review-topbar {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  align-items: center;
-  margin-bottom: 12px;
-  padding: 14px 16px;
-  backdrop-filter: blur(16px);
-}
-
-.review-topbar-main,
-.review-topbar-actions,
-.topbar-stats {
+.review-toolbar,
+.review-toolbar-main,
+.review-toolbar-actions {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
-.review-topbar-main {
+.review-toolbar {
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+  padding: 4px 2px 10px;
+}
+
+.review-toolbar-main {
   min-width: 0;
 }
 
-.review-topbar-actions {
+.review-toolbar-actions {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
 
-.topbar-stats {
-  flex-wrap: wrap;
-  color: #98a0ab;
-  font-size: 0.85rem;
-}
-
-.topbar-stats span {
-  padding: 0 8px;
-  border-left: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.topbar-stats span:first-child {
-  padding-left: 0;
-  border-left: 0;
+.review-toolbar-title {
+  color: #f2f4f6;
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .floating-message {
@@ -403,8 +399,13 @@ a {
   gap: 12px;
   min-height: 58px;
   padding: 10px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  background: #0c0d10;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  background: #17191d;
+}
+
+.diff-viewer-file-meta {
+  display: grid;
+  gap: 4px;
 }
 
 .file-tree-header strong,
@@ -414,7 +415,7 @@ a {
 
 .file-tree-header span,
 .diff-viewer-header span {
-  color: #838b97;
+  color: #7b8390;
 }
 
 .file-tree-list {
@@ -460,7 +461,7 @@ a {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #727985;
+  color: #646b77;
 }
 
 .review-file-tree .rc-tree-switcher-noop {
@@ -515,11 +516,11 @@ a {
 }
 
 .file-tree-file-node .rc-tree-node-content-wrapper:hover .file-tree-row {
-  background: #0e1116;
+  background: #1d2026;
 }
 
 .file-tree-file-node.is-selected .file-tree-row {
-  background: #101923;
+  background: #22262d;
 }
 
 .file-tree-file-node.is-reviewed .file-tree-row {
@@ -544,7 +545,7 @@ a {
 }
 
 .file-tree-directory-node .rc-tree-node-content-wrapper:hover .tree-folder-name {
-  background: #0e1116;
+  background: #1d2026;
 }
 
 .file-tree-main,
@@ -573,11 +574,11 @@ a {
 .file-tree-file-node.is-reviewed .file-path {
   text-decoration: line-through;
   text-decoration-thickness: 1.5px;
-  color: #8f97a3;
+  color: #838b97;
 }
 
 .file-type {
-  color: #767e8b;
+  color: #69717d;
   text-transform: capitalize;
   font-size: 0.68rem;
   line-height: 1;
@@ -589,11 +590,22 @@ a {
 }
 
 .diff-stat.added {
-  color: #4bd686;
+  color: #79c86d;
 }
 
 .diff-stat.removed {
-  color: #ff8a8a;
+  color: #e17d7d;
+}
+
+.diff-viewer-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.review-mobile-sidebar-toggle {
+  display: none;
+  padding: 10px 12px 0;
 }
 
 .single-diff-shell {
@@ -739,9 +751,9 @@ a {
   }
 
   .repo-picker,
-  .review-topbar,
-  .review-topbar-main,
-  .review-topbar-actions,
+  .review-toolbar,
+  .review-toolbar-main,
+  .review-toolbar-actions,
   .setup-ready-bar,
   .file-tree-row,
   .file-tree-meta,
@@ -755,5 +767,9 @@ a {
 
   .repo-picker {
     grid-template-columns: 1fr;
+  }
+
+  .review-mobile-sidebar-toggle {
+    display: block;
   }
 }
