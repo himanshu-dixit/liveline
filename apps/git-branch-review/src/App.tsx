@@ -1,8 +1,28 @@
-import { FormEvent, useEffect, useState } from "react";
+import {
+  FormEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
-import { FileDiff } from "@pierre/diffs/react";
+import {
+  parsePatchFiles,
+  type DiffLineAnnotation,
+  type FileContents,
+  type FileDiffMetadata,
+  type OnDiffLineClickProps,
+  type SelectedLineRange,
+  type SelectionSide,
+} from "@pierre/diffs";
+import {
+  MultiFileDiff,
+  WorkerPoolContextProvider,
+} from "@pierre/diffs/react";
+import Tree from "rc-tree";
+import type { DataNode } from "rc-tree/es/interface";
+import { workerFactory } from "./utils/workerFactory";
 import "./App.css";
 
 type RepoContext = {
@@ -26,13 +46,171 @@ type DiffResult = {
   summary: DiffSummary;
 };
 
+type StoredLineComment = {
+  id: string;
+  fileKey: string;
+  fileLabel: string;
+  side: "additions" | "deletions";
+  startLine: number;
+  endLine: number;
+  body: string;
+};
+
+type DraftLineComment = {
+  commentId?: string;
+  fileKey: string;
+  side: "additions" | "deletions";
+  startLine: number;
+  endLine: number;
+  body: string;
+};
+
+type AnnotationMetadata = {
+  kind: "stored" | "draft";
+  commentId?: string;
+  body: string;
+};
+
+type DiffPointerLocation = {
+  lineNumber: number;
+  side: SelectionSide;
+};
+
 const DIFF_OPTIONS = {
-  theme: "pierre-light",
-  themeType: "light",
-  diffStyle: "unified",
+  theme: { dark: "pierre-dark", light: "pierre-light" },
+  diffStyle: "split",
   overflow: "scroll",
   lineDiffType: "word",
 } as const;
+
+const DIFF_DEBUG = true;
+
+const HIGHLIGHTER_LANGS = ["typescript", "javascript", "css", "html"] as const;
+const DIFF_UNSAFE_CSS = `
+  [data-gutter-utility-slot] {
+    left: 6px;
+    right: auto;
+    justify-content: flex-start;
+    width: 24px;
+    overflow: visible;
+  }
+
+  [data-column-number] {
+    padding-left: 34px;
+  }
+
+  [data-utility-button] {
+    width: 18px;
+    height: 18px;
+    margin-right: 0;
+    border: 1px solid rgba(113, 221, 174, 0.55);
+    border-radius: 999px;
+    background: rgba(7, 12, 10, 0.95);
+    color: #71ddae;
+    box-shadow: 0 0 0 1px rgba(113, 221, 174, 0.12);
+  }
+`;
+
+function getDeepElementFromPoint(x: number, y: number) {
+  let current: Element | null = document.elementFromPoint(x, y);
+
+  while (current instanceof HTMLElement && current.shadowRoot) {
+    const nested = current.shadowRoot.elementFromPoint(x, y);
+    if (!nested || nested === current) {
+      break;
+    }
+    current = nested;
+  }
+
+  return current;
+}
+
+function debugDiffLog(event: string, payload?: unknown) {
+  if (!DIFF_DEBUG) {
+    return;
+  }
+
+  console.log(`[git-branch-review] ${event}`, payload);
+}
+
+function findClosestAcrossShadowBoundary(element: Element | null, selector: string) {
+  let current: Element | null = element;
+
+  while (current) {
+    const match = current.closest(selector);
+    if (match) {
+      return match;
+    }
+
+    const root = current.getRootNode();
+    current = root instanceof ShadowRoot ? root.host : null;
+  }
+
+  return null;
+}
+
+function getDiffPointerLocationFromPoint(x: number, y: number): DiffPointerLocation | null {
+  const target = getDeepElementFromPoint(x, y);
+  const lineElement = findClosestAcrossShadowBoundary(
+    target,
+    "[data-line], [data-column-number], [data-no-newline]",
+  );
+
+  if (!(lineElement instanceof HTMLElement)) {
+    debugDiffLog("pointer-location:missing-line", { x, y });
+    return null;
+  }
+
+  const lineType = lineElement.getAttribute("data-line-type");
+  if (lineType !== "change-addition" && lineType !== "change-deletion") {
+    debugDiffLog("pointer-location:ignored-line-type", { x, y, lineType });
+    return null;
+  }
+
+  const lineIndex = lineElement.getAttribute("data-line-index");
+  const lineRoot = lineElement.getRootNode();
+  const numberElement =
+    lineElement.hasAttribute("data-column-number")
+      ? lineElement
+      : lineIndex && lineRoot instanceof ShadowRoot
+        ? lineRoot.querySelector<HTMLElement>(
+            `[data-column-number][data-line-index="${lineIndex}"]`,
+          )
+        : null;
+
+  const lineNumberValue = numberElement?.getAttribute("data-column-number");
+  const lineNumber = lineNumberValue ? Number.parseInt(lineNumberValue, 10) : Number.NaN;
+
+  if (!Number.isFinite(lineNumber)) {
+    debugDiffLog("pointer-location:invalid-line-number", {
+      x,
+      y,
+      lineIndex,
+      lineNumberValue,
+    });
+    return null;
+  }
+
+  const sideContainer = findClosestAcrossShadowBoundary(
+    lineElement,
+    "[data-additions], [data-deletions]",
+  );
+  if (!(sideContainer instanceof HTMLElement)) {
+    debugDiffLog("pointer-location:missing-side", { x, y, lineNumber });
+    return null;
+  }
+
+  const location = {
+    lineNumber,
+    side: (
+      sideContainer.hasAttribute("data-deletions") ? "deletions" : "additions"
+    ) as SelectionSide,
+  };
+
+  debugDiffLog("pointer-location:resolved", location);
+
+  return location;
+}
 
 function reviewStorageKey(repoRoot: string, base: string, target: string) {
   return `git-branch-review:${repoRoot}:${base}...${target}`;
@@ -50,7 +228,191 @@ function sanitizeFileSegment(value: string) {
   return value.replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "") || "review";
 }
 
+function buildVirtualFile(
+  file: FileDiffMetadata | undefined,
+  side: "old" | "new",
+): FileContents | null {
+  if (!file) {
+    return null;
+  }
+
+  const isOld = side === "old";
+  const lines = isOld ? file.deletionLines : file.additionLines;
+  const name = isOld ? file.prevName || file.name : file.name;
+
+  return {
+    name,
+    contents: lines.join("\n"),
+    lang: file.lang,
+    cacheKey: `${file.cacheKey || fileReviewKey(file)}:${side}`,
+  };
+}
+
+function commentStorageKey(repoRoot: string, base: string, target: string) {
+  return `git-branch-review-comments:${repoRoot}:${base}...${target}`;
+}
+
+type ReviewTreeNode = DataNode & {
+  fileIndex?: number;
+  reviewed?: boolean;
+};
+
+function buildFileTree(files: FileDiffMetadata[]) {
+  type MutableDirectoryNode = {
+    key: string;
+    title: string;
+    selectable?: boolean;
+    name: string;
+    children: Map<string, MutableDirectoryNode | ReviewTreeNode>;
+  };
+
+  function isMutableDirectoryNode(
+    node: MutableDirectoryNode | ReviewTreeNode | undefined,
+  ): node is MutableDirectoryNode {
+    return Boolean(node && "children" in node && node.children instanceof Map);
+  }
+
+  const root: MutableDirectoryNode = {
+    key: "",
+    title: "",
+    name: "",
+    children: new Map(),
+  };
+
+  for (const [index, file] of files.entries()) {
+    const segments = file.name.split("/").filter(Boolean);
+    let current = root;
+
+    for (const [segmentIndex, segment] of segments.entries()) {
+      const currentPath = segments.slice(0, segmentIndex + 1).join("/");
+      const isLeaf = segmentIndex === segments.length - 1;
+
+      if (isLeaf) {
+        current.children.set(segment, {
+          key: currentPath,
+          title: segment,
+          name: segment,
+          isLeaf: true,
+          fileIndex: index,
+          reviewed: false,
+        });
+        continue;
+      }
+
+      const existing = current.children.get(segment);
+      if (isMutableDirectoryNode(existing)) {
+        current = existing;
+        continue;
+      }
+
+      const directoryNode: MutableDirectoryNode = {
+        key: currentPath,
+        title: segment,
+        selectable: false,
+        name: segment,
+        children: new Map(),
+      };
+      current.children.set(segment, directoryNode);
+      current = directoryNode;
+    }
+  }
+
+  function finalizeDirectory(node: MutableDirectoryNode): ReviewTreeNode[] {
+    return [...node.children.values()]
+      .map((child) =>
+        isMutableDirectoryNode(child)
+          ? {
+              key: child.key,
+              title: child.title,
+              selectable: false,
+              children: finalizeDirectory(child),
+            }
+          : child,
+      )
+      .sort((left, right) => {
+        const leftIsDirectory = Boolean(left.children);
+        const rightIsDirectory = Boolean(right.children);
+        if (leftIsDirectory !== rightIsDirectory) {
+          return leftIsDirectory ? -1 : 1;
+        }
+
+        return String(left.title).localeCompare(String(right.title));
+      });
+  }
+
+  return finalizeDirectory(root);
+}
+
+function collectDirectoryPaths(nodes: ReviewTreeNode[], into = new Set<string>()) {
+  for (const node of nodes) {
+    if (!node.children?.length) {
+      continue;
+    }
+
+    into.add(String(node.key));
+    collectDirectoryPaths(node.children, into);
+  }
+
+  return into;
+}
+
+function decorateTreeNode(
+  node: ReviewTreeNode,
+  files: FileDiffMetadata[],
+  reviewedFiles: string[],
+  selectedFileIndex: number,
+): ReviewTreeNode {
+  if (node.children?.length) {
+    return {
+      ...node,
+      className: "file-tree-directory-node",
+      title: <span className="tree-folder-name">{String(node.title)}</span>,
+      children: node.children.map((child) =>
+        decorateTreeNode(child as ReviewTreeNode, files, reviewedFiles, selectedFileIndex),
+      ),
+    };
+  }
+
+  const fileIndex = node.fileIndex ?? -1;
+  const file = files[fileIndex];
+  if (!file) {
+    return node;
+  }
+
+  const reviewed = reviewedFiles.includes(fileReviewKey(file));
+  const selected = fileIndex === selectedFileIndex;
+  const stats = getFileChangeStats(file);
+
+  return {
+    ...node,
+    className: [
+      "file-tree-file-node",
+      selected ? "is-selected" : "",
+      reviewed ? "is-reviewed" : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
+    title: (
+      <div className="file-tree-row">
+        <div className="file-tree-main">
+          <span className="file-path">{file.name.split("/").pop() || file.name}</span>
+          <span className="file-type">{file.type}</span>
+        </div>
+        <div className="file-tree-meta">
+          <span className="diff-stat added">+{stats.additions}</span>
+          <span className="diff-stat removed">-{stats.deletions}</span>
+        </div>
+      </div>
+    ),
+  };
+}
+
+type AppPage = "setup" | "review";
+
 function App() {
+  const [page, setPage] = useState<AppPage>(() =>
+    window.location.hash === "#/review" ? "review" : "setup",
+  );
   const [repo, setRepo] = useState<RepoContext | null>(null);
   const [repoPathInput, setRepoPathInput] = useState("");
   const [selectedRepoPath, setSelectedRepoPath] = useState("");
@@ -58,13 +420,38 @@ function App() {
   const [targetBranch, setTargetBranch] = useState("");
   const [diffResult, setDiffResult] = useState<DiffResult | null>(null);
   const [parsedFiles, setParsedFiles] = useState<FileDiffMetadata[]>([]);
+  const [selectedFileIndex, setSelectedFileIndex] = useState(0);
   const [reviewedFiles, setReviewedFiles] = useState<string[]>([]);
+  const [lineComments, setLineComments] = useState<StoredLineComment[]>([]);
+  const [draftComment, setDraftComment] = useState<DraftLineComment | null>(null);
+  const [selectedRange, setSelectedRange] = useState<SelectedLineRange | null>(null);
   const [reviewStateReady, setReviewStateReady] = useState(false);
+  const [commentStateReady, setCommentStateReady] = useState(false);
   const [isLoadingRepo, setIsLoadingRepo] = useState(true);
   const [isComparing, setIsComparing] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
   const [error, setError] = useState("");
   const [renderError, setRenderError] = useState("");
+  const [expandedDirectories, setExpandedDirectories] = useState<string[]>([]);
+  const customGutterDragRef = useRef<{
+    anchor: DiffPointerLocation;
+    move: (event: PointerEvent) => void;
+    end: (event: PointerEvent) => void;
+  } | null>(null);
+  const isCustomGutterDraggingRef = useRef(false);
+
+  useEffect(() => {
+    function syncPageFromHash() {
+      setPage(window.location.hash === "#/review" ? "review" : "setup");
+    }
+
+    window.addEventListener("hashchange", syncPageFromHash);
+    syncPageFromHash();
+
+    return () => {
+      window.removeEventListener("hashchange", syncPageFromHash);
+    };
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -114,6 +501,10 @@ function App() {
   useEffect(() => {
     if (!diffResult?.diff) {
       setParsedFiles([]);
+      setSelectedFileIndex(0);
+      setExpandedDirectories([]);
+      setDraftComment(null);
+      setSelectedRange(null);
       setRenderError("");
       setReviewStateReady(false);
       return;
@@ -121,7 +512,12 @@ function App() {
 
     try {
       const patches = parsePatchFiles(diffResult.diff);
-      setParsedFiles(patches.flatMap((patch) => patch.files));
+      const files = patches.flatMap((patch) => patch.files);
+      setParsedFiles(files);
+      setSelectedFileIndex(0);
+      setExpandedDirectories([...collectDirectoryPaths(buildFileTree(files))]);
+      setDraftComment(null);
+      setSelectedRange(null);
       setRenderError("");
     } catch (parseError) {
       setParsedFiles([]);
@@ -147,6 +543,21 @@ function App() {
   }, [diffResult, parsedFiles, repo]);
 
   useEffect(() => {
+    if (!repo || !diffResult) {
+      setLineComments([]);
+      setCommentStateReady(false);
+      return;
+    }
+
+    const key = commentStorageKey(repo.repoRoot, diffResult.base, diffResult.target);
+    const saved = window.localStorage.getItem(key);
+    const parsed = saved ? safelyParseLineComments(saved) : [];
+    const validKeys = new Set(parsedFiles.map((file) => fileReviewKey(file)));
+    setLineComments(parsed.filter((entry) => validKeys.has(entry.fileKey)));
+    setCommentStateReady(true);
+  }, [diffResult, parsedFiles, repo]);
+
+  useEffect(() => {
     if (!repo || !diffResult || !reviewStateReady) {
       return;
     }
@@ -155,6 +566,15 @@ function App() {
     window.localStorage.setItem(key, JSON.stringify(reviewedFiles));
   }, [diffResult, repo, reviewedFiles]);
 
+  useEffect(() => {
+    if (!repo || !diffResult || !commentStateReady) {
+      return;
+    }
+
+    const key = commentStorageKey(repo.repoRoot, diffResult.base, diffResult.target);
+    window.localStorage.setItem(key, JSON.stringify(lineComments));
+  }, [commentStateReady, diffResult, lineComments, repo]);
+
   async function handleCompare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
@@ -162,7 +582,11 @@ function App() {
     setDiffResult(null);
     setParsedFiles([]);
     setReviewedFiles([]);
+    setLineComments([]);
+    setDraftComment(null);
+    setSelectedRange(null);
     setReviewStateReady(false);
+    setCommentStateReady(false);
 
     if (!baseBranch.trim() || !targetBranch.trim()) {
       setError("Enter both branches before comparing.");
@@ -179,6 +603,7 @@ function App() {
       });
 
       setDiffResult(result);
+      window.location.hash = "/review";
     } catch (compareError) {
       setError(
         compareError instanceof Error ? compareError.message : "Unable to compare branches.",
@@ -209,6 +634,7 @@ function App() {
           comment: diffResult.comment,
           files: parsedFiles,
           reviewedFiles,
+          lineComments,
         })
       : "";
 
@@ -254,7 +680,11 @@ function App() {
       setDiffResult(null);
       setParsedFiles([]);
       setReviewedFiles([]);
+      setLineComments([]);
+      setDraftComment(null);
+      setSelectedRange(null);
       setReviewStateReady(false);
+      setCommentStateReady(false);
       setRepoPathInput(selected);
       setSelectedRepoPath(selected);
     }
@@ -265,282 +695,815 @@ function App() {
     setDiffResult(null);
     setParsedFiles([]);
     setReviewedFiles([]);
+    setLineComments([]);
+    setDraftComment(null);
+    setSelectedRange(null);
     setReviewStateReady(false);
+    setCommentStateReady(false);
     setSelectedRepoPath(repoPathInput.trim());
   }
 
+  function handleSelectFile(index: number) {
+    setDraftComment(null);
+    setSelectedRange(null);
+    setSelectedFileIndex(index);
+  }
+
+  function handleBackToSetup() {
+    window.location.hash = "/";
+  }
+
+  const selectedFile = parsedFiles[selectedFileIndex];
+  const selectedOldFile = useMemo(
+    () => buildVirtualFile(selectedFile, "old"),
+    [selectedFile],
+  );
+  const selectedNewFile = useMemo(
+    () => buildVirtualFile(selectedFile, "new"),
+    [selectedFile],
+  );
+  const selectedFileStats = selectedFile ? getFileChangeStats(selectedFile) : null;
+  const selectedFileKey = selectedFile ? fileReviewKey(selectedFile) : "";
+  const selectedFileComments = lineComments.filter((comment) => comment.fileKey === selectedFileKey);
+  const selectedFileAnnotations = buildLineAnnotations(selectedFileComments, draftComment);
+
+  useEffect(() => {
+    if (isCustomGutterDraggingRef.current) {
+      return;
+    }
+
+    if (!selectedRange || !selectedFile) {
+      return;
+    }
+
+    const rangeSide = selectedRange.side;
+    const rangeEndSide = selectedRange.endSide ?? selectedRange.side;
+
+    if (!rangeSide || !rangeEndSide || rangeSide !== rangeEndSide) {
+      debugDiffLog("selected-range:effect:ignored", selectedRange);
+      return;
+    }
+
+    const normalizedStart = Math.min(selectedRange.start, selectedRange.end);
+    const normalizedEnd = Math.max(selectedRange.start, selectedRange.end);
+
+    if (normalizedStart === normalizedEnd) {
+      debugDiffLog("selected-range:effect:single-line-ignored", {
+        selectedFileKey,
+        rangeSide,
+        normalizedStart,
+      });
+      return;
+    }
+
+    debugDiffLog("selected-range:effect", {
+      selectedFileKey,
+      rangeSide,
+      normalizedStart,
+      normalizedEnd,
+    });
+
+    setDraftComment((current) => {
+      if (
+        current &&
+        current.fileKey === selectedFileKey &&
+        current.side === rangeSide &&
+        current.startLine === normalizedStart &&
+        current.endLine === normalizedEnd
+      ) {
+        return current;
+      }
+
+      return {
+        fileKey: selectedFileKey,
+        side: rangeSide,
+        startLine: normalizedStart,
+        endLine: normalizedEnd,
+        body: current?.commentId ? "" : current?.body ?? "",
+      };
+    });
+  }, [selectedFile, selectedFileKey, selectedRange]);
+
+  useEffect(() => {
+    return () => {
+      if (!customGutterDragRef.current) {
+        return;
+      }
+
+      window.removeEventListener("pointermove", customGutterDragRef.current.move, true);
+      window.removeEventListener("pointerup", customGutterDragRef.current.end, true);
+      window.removeEventListener("pointercancel", customGutterDragRef.current.end, true);
+      customGutterDragRef.current = null;
+      isCustomGutterDraggingRef.current = false;
+    };
+  }, []);
+
+  function openDraftForLine(
+    side: DraftLineComment["side"],
+    startLine: number,
+    endLine = startLine,
+    lineType?: OnDiffLineClickProps["lineType"],
+  ) {
+    if (
+      !selectedFile ||
+      (lineType &&
+        lineType !== "change-addition" &&
+        lineType !== "change-deletion")
+    ) {
+      return;
+    }
+
+    const normalizedStart = Math.min(startLine, endLine);
+    const normalizedEnd = Math.max(startLine, endLine);
+
+    debugDiffLog("draft:open", {
+      selectedFileKey,
+      side,
+      normalizedStart,
+      normalizedEnd,
+      lineType,
+    });
+
+    setDraftComment((current) => {
+      if (
+        current &&
+        current.fileKey === selectedFileKey &&
+        current.side === side &&
+        current.startLine === normalizedStart &&
+        current.endLine === normalizedEnd
+      ) {
+        return current;
+      }
+
+      return {
+        fileKey: selectedFileKey,
+        side,
+        startLine: normalizedStart,
+        endLine: normalizedEnd,
+        body: "",
+      };
+    });
+  }
+
+  function handleEditComment(commentId: string) {
+    const comment = selectedFileComments.find((entry) => entry.id === commentId);
+    if (!comment) {
+      return;
+    }
+
+    setSelectedRange({
+      start: comment.startLine,
+      end: comment.endLine,
+      side: comment.side,
+      endSide: comment.side,
+    });
+    setDraftComment({
+      commentId: comment.id,
+      fileKey: comment.fileKey,
+      side: comment.side,
+      startLine: comment.startLine,
+      endLine: comment.endLine,
+      body: comment.body,
+    });
+  }
+
+  function handleLineSelected(range: SelectedLineRange | null) {
+    debugDiffLog("line-selected", range);
+    setSelectedRange(range);
+
+    if (!range || !selectedFile) {
+      return;
+    }
+
+    const rangeSide = range.side;
+    const rangeEndSide = range.endSide ?? range.side;
+
+    if (!rangeSide || !rangeEndSide || rangeSide !== rangeEndSide) {
+      debugDiffLog("line-selected:ignored", range);
+      return;
+    }
+
+    if (range.start === range.end) {
+      debugDiffLog("line-selected:single-line-ignored", range);
+      return;
+    }
+
+    openDraftForLine(rangeSide, range.start, range.end);
+  }
+
+  function startCustomGutterDrag(anchor: DiffPointerLocation, event: PointerEvent) {
+    if (!selectedFile) {
+      debugDiffLog("gutter-drag:start:missing-file");
+      return;
+    }
+
+    debugDiffLog("gutter-drag:start", anchor);
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (customGutterDragRef.current) {
+      window.removeEventListener("pointermove", customGutterDragRef.current.move, true);
+      window.removeEventListener("pointerup", customGutterDragRef.current.end, true);
+      window.removeEventListener("pointercancel", customGutterDragRef.current.end, true);
+    }
+
+    isCustomGutterDraggingRef.current = true;
+    setDraftComment(null);
+    setSelectedRange({
+      start: anchor.lineNumber,
+      end: anchor.lineNumber,
+      side: anchor.side,
+      endSide: anchor.side,
+    });
+
+    const move = (moveEvent: PointerEvent) => {
+      const nextLocation = getDiffPointerLocationFromPoint(
+        moveEvent.clientX,
+        moveEvent.clientY,
+      );
+
+      if (!nextLocation || nextLocation.side !== anchor.side) {
+        debugDiffLog("gutter-drag:move:ignored", {
+          anchor,
+          nextLocation,
+        });
+        return;
+      }
+
+      debugDiffLog("gutter-drag:move", {
+        anchor,
+        nextLocation,
+      });
+      setSelectedRange({
+        start: anchor.lineNumber,
+        end: nextLocation.lineNumber,
+        side: anchor.side,
+        endSide: nextLocation.side,
+      });
+    };
+
+    const end = (endEvent: PointerEvent) => {
+      const finalLocation =
+        getDiffPointerLocationFromPoint(endEvent.clientX, endEvent.clientY) ?? anchor;
+
+      debugDiffLog("gutter-drag:end", {
+        anchor,
+        finalLocation,
+      });
+
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", end, true);
+      window.removeEventListener("pointercancel", end, true);
+      customGutterDragRef.current = null;
+      isCustomGutterDraggingRef.current = false;
+
+      if (finalLocation.side !== anchor.side) {
+        debugDiffLog("gutter-drag:end:side-mismatch", {
+          anchor,
+          finalLocation,
+        });
+        setSelectedRange(null);
+        return;
+      }
+
+      setSelectedRange({
+        start: anchor.lineNumber,
+        end: finalLocation.lineNumber,
+        side: anchor.side,
+        endSide: finalLocation.side,
+      });
+      openDraftForLine(anchor.side, anchor.lineNumber, finalLocation.lineNumber);
+    };
+
+    customGutterDragRef.current = { anchor, move, end };
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", end, true);
+    window.addEventListener("pointercancel", end, true);
+  }
+
+  function handleSaveDraftComment() {
+    if (!draftComment) {
+      return;
+    }
+
+    const body = draftComment.body.trim();
+
+    if (!body) {
+      return;
+    }
+
+    const currentFile = parsedFiles.find(
+      (file) => fileReviewKey(file) === draftComment.fileKey,
+    );
+
+    if (!currentFile) {
+      return;
+    }
+
+    setLineComments((current) => {
+      if (draftComment.commentId) {
+        return current.map((comment) =>
+          comment.id === draftComment.commentId
+            ? {
+                ...comment,
+                side: draftComment.side,
+                startLine: draftComment.startLine,
+                endLine: draftComment.endLine,
+                body,
+                fileLabel: fileLabel(currentFile),
+              }
+            : comment,
+        );
+      }
+
+      return [
+        ...current,
+        {
+          id: createCommentId(),
+          fileKey: draftComment.fileKey,
+          fileLabel: fileLabel(currentFile),
+          side: draftComment.side,
+          startLine: draftComment.startLine,
+          endLine: draftComment.endLine,
+          body,
+        },
+      ];
+    });
+    setDraftComment(null);
+    setSelectedRange(null);
+  }
+
+  function handleDeleteComment(commentId: string) {
+    setLineComments((current) =>
+      current.filter((comment) => comment.id !== commentId),
+    );
+  }
+
+  const draftRangeLabel = draftComment ? formatRangeLabel(draftComment) : "";
+  const fileTree = useMemo(
+    () =>
+      buildFileTree(parsedFiles).map((node) =>
+        decorateTreeNode(node, parsedFiles, reviewedFiles, selectedFileIndex),
+      ),
+    [parsedFiles, reviewedFiles, selectedFileIndex],
+  );
+
+  if (page === "review") {
+    return (
+      <main className="review-page">
+        <section className="review-topbar">
+          <div className="review-topbar-main">
+            <button type="button" className="secondary-button" onClick={handleBackToSetup}>
+              Back
+            </button>
+            <div>
+              <p className="eyebrow">Review Workspace</p>
+              <h1>
+                {diffResult ? `${diffResult.base} → ${diffResult.target}` : "No review loaded"}
+              </h1>
+            </div>
+          </div>
+          {diffResult ? (
+            <div className="review-topbar-actions">
+              <div className="topbar-stats">
+                <span>{diffResult.summary.filesChanged} files</span>
+                <span>+{diffResult.summary.insertions}</span>
+                <span>-{diffResult.summary.deletions}</span>
+                <span>
+                  {reviewedCount}/{parsedFiles.length || diffResult.summary.filesChanged} reviewed
+                </span>
+              </div>
+              <button type="button" className="compare-submit" onClick={handleDownloadMarkdown}>
+                Generate markdown
+              </button>
+              <button type="button" className="secondary-button" onClick={handleCopyMarkdown}>
+                Copy markdown
+              </button>
+            </div>
+          ) : null}
+        </section>
+
+        {copyStatus ? <p className="info floating-message">{copyStatus}</p> : null}
+        {error ? <p className="error floating-message">{error}</p> : null}
+
+        {!diffResult ? (
+          <section className="review-empty-state">
+            <p>No diff has been generated yet.</p>
+            <button type="button" className="compare-submit" onClick={handleBackToSetup}>
+              Select repo and branches
+            </button>
+          </section>
+        ) : parsedFiles.length > 0 ? (
+          <section className="review-workspace review-workspace-page">
+            <aside className="file-tree-pane">
+              <div className="file-tree-header">
+                <strong>{parsedFiles.length} files changed</strong>
+                <span>
+                  +{diffResult.summary.insertions} -{diffResult.summary.deletions}
+                </span>
+              </div>
+              <div className="file-tree-list">
+                <Tree<ReviewTreeNode>
+                  className="review-file-tree"
+                  treeData={fileTree}
+                  selectedKeys={selectedFile ? [selectedFile.name] : []}
+                  expandedKeys={expandedDirectories}
+                  onExpand={(keys) => setExpandedDirectories(keys.map(String))}
+                  onSelect={(_, info) => {
+                    if (typeof info.node.fileIndex === "number") {
+                      handleSelectFile(info.node.fileIndex);
+                    }
+                  }}
+                  selectable
+                  showIcon={false}
+                  switcherIcon={() => <span className="tree-chevron">▸</span>}
+                  motion={null}
+                />
+              </div>
+            </aside>
+
+            <section className="diff-viewer-pane">
+              {renderError ? <p className="error">{renderError}</p> : null}
+
+              {selectedFile ? (
+                <>
+                  <div className="diff-viewer-header">
+                    <div>
+                      <span className="meta-label">Selected file</span>
+                      <strong>{fileLabel(selectedFile)}</strong>
+                    </div>
+                    <div className="diff-viewer-actions">
+                      {selectedFileStats ? (
+                        <span className="diff-summary-inline">
+                          <span className="diff-stat added">+{selectedFileStats.additions}</span>
+                          <span className="diff-stat removed">-{selectedFileStats.deletions}</span>
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        className={`inline-review-toggle ${reviewedFiles.includes(fileReviewKey(selectedFile)) ? "is-reviewed" : ""}`}
+                        onClick={() => toggleReviewed(selectedFile)}
+                      >
+                        {reviewedFiles.includes(fileReviewKey(selectedFile))
+                          ? "Reviewed"
+                          : "Mark reviewed"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="single-diff-shell review-diff-shell">
+                    {selectedOldFile && selectedNewFile ? (
+                      <WorkerPoolContextProvider
+                        poolOptions={{ workerFactory }}
+                        highlighterOptions={{
+                          theme: { dark: "pierre-dark", light: "pierre-light" },
+                          langs: [...HIGHLIGHTER_LANGS],
+                        }}
+                      >
+                        <MultiFileDiff
+                          oldFile={selectedOldFile}
+                          newFile={selectedNewFile}
+                          options={{
+                            ...DIFF_OPTIONS,
+                            unsafeCSS: DIFF_UNSAFE_CSS,
+                            enableGutterUtility: true,
+                            enableLineSelection: true,
+                            onLineSelected: handleLineSelected,
+                            renderGutterUtility: (getHoveredRow) => {
+                              const hoveredRow = getHoveredRow();
+                              if (!hoveredRow) {
+                                return null;
+                              }
+
+                              const button = document.createElement("button");
+                              button.type = "button";
+                              button.setAttribute("data-utility-button", "");
+                              button.textContent = "+";
+                              button.addEventListener("pointerdown", (event) => {
+                                startCustomGutterDrag(
+                                  {
+                                    lineNumber: hoveredRow.lineNumber,
+                                    side: hoveredRow.side,
+                                  },
+                                  event,
+                                );
+                              });
+
+                              return button;
+                            },
+                          }}
+                          selectedLines={selectedRange}
+                          lineAnnotations={selectedFileAnnotations}
+                          renderAnnotation={(annotation) => {
+                            if (annotation.metadata.kind === "draft" && draftComment) {
+                              return (
+                                <div className="line-comment">
+                                  <div className="line-comment-meta">
+                                    <span>{draftRangeLabel}</span>
+                                    <span>{draftComment.commentId ? "Editing" : "Draft"}</span>
+                                  </div>
+                                  <div className="line-comment-editor">
+                                    <textarea
+                                      value={draftComment.body}
+                                      onChange={(event) => {
+                                        const nextBody = event.currentTarget.value;
+                                        setDraftComment((current) =>
+                                          current
+                                            ? { ...current, body: nextBody }
+                                            : current,
+                                        );
+                                      }}
+                                      placeholder="Add an inline comment"
+                                      autoFocus
+                                    />
+                                    <div className="line-comment-actions">
+                                      <button
+                                        type="button"
+                                        className="secondary-button"
+                                        onClick={() => {
+                                          setDraftComment(null);
+                                          setSelectedRange(null);
+                                        }}
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="compare-submit"
+                                        onClick={handleSaveDraftComment}
+                                        disabled={!draftComment.body.trim()}
+                                      >
+                                        {draftComment.commentId ? "Save changes" : "Add comment"}
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <div className="line-comment">
+                                <div className="line-comment-meta">
+                                  <span>
+                                    {formatStoredRangeLabel(
+                                      annotation.metadata.commentId,
+                                      selectedFileComments,
+                                    )}
+                                  </span>
+                                  <span>Comment</span>
+                                </div>
+
+                                <div className="line-comment-body">
+                                  <p>{annotation.metadata.body}</p>
+                                  <button
+                                    type="button"
+                                    className="secondary-button"
+                                    onClick={() =>
+                                      handleEditComment(annotation.metadata.commentId!)
+                                    }
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="comment-delete"
+                                    onClick={() =>
+                                      handleDeleteComment(annotation.metadata.commentId!)
+                                    }
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          }}
+                        />
+                      </WorkerPoolContextProvider>
+                    ) : null}
+                    <p className="diff-attribution">
+                      Diff rendering by <a href="https://diffs.com" target="_blank" rel="noreferrer">Diffs from Pierre</a>.
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <p className="empty-state">Select a file to inspect its diff.</p>
+              )}
+            </section>
+          </section>
+        ) : (
+          <section className="review-empty-state">
+            <p>{diffResult.diff ? "No renderable files were found in this diff." : "No changes found."}</p>
+          </section>
+        )}
+      </main>
+    );
+  }
+
   return (
-    <main className="shell">
-      <section className="hero">
+    <main className="shell setup-shell">
+      <section className="hero setup-hero">
         <p className="eyebrow">Tauri Git Review</p>
-        <h1>Compare two branches with real diffs.com rendering.</h1>
+        <h1>Select repo and branches first.</h1>
         <p className="lede">
-          This desktop app reads the current repository, renders each changed
-          file with `@pierre/diffs`, and lets you persist reviewed-file state for
-          each branch comparison.
+          This page is only for repository and branch selection. The diff opens in a dedicated review page.
         </p>
       </section>
 
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Repository</h2>
-            <p>Select a git repository and inspect its detected root.</p>
+      <section className="setup-grid">
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Repository</h2>
+              <p>Select a git repository and inspect its detected root.</p>
+            </div>
+            {isLoadingRepo ? <span className="badge">Loading…</span> : null}
           </div>
-          {isLoadingRepo ? <span className="badge">Loading…</span> : null}
-        </div>
 
-        <div className="repo-picker">
-          <label>
-            <span>Repository path</span>
-            <input
-              value={repoPathInput}
-              onChange={(event) => setRepoPathInput(event.currentTarget.value)}
-              placeholder="/path/to/repository"
-            />
-          </label>
-          <button type="button" className="secondary-button" onClick={handleUseRepo}>
-            Use repo
-          </button>
-          <button type="button" className="secondary-button" onClick={handlePickRepo}>
-            Browse folder
-          </button>
-        </div>
+          <div className="repo-picker">
+            <label>
+              <span>Repository path</span>
+              <input
+                value={repoPathInput}
+                onChange={(event) => setRepoPathInput(event.currentTarget.value)}
+                placeholder="/path/to/repository"
+              />
+            </label>
+            <button type="button" className="secondary-button" onClick={handleUseRepo}>
+              Use repo
+            </button>
+            <button type="button" className="secondary-button" onClick={handlePickRepo}>
+              Browse folder
+            </button>
+          </div>
 
-        {repo ? (
-          <div className="meta-grid">
-            <article className="meta-card">
-              <span className="meta-label">PWD</span>
-              <code>{repo.cwd}</code>
-            </article>
-            <article className="meta-card">
+          {repo ? (
+            <div className="meta-grid">
+              <article className="meta-card">
+                <span className="meta-label">PWD</span>
+                <code>{repo.cwd}</code>
+              </article>
+              <article className="meta-card">
+                <span className="meta-label">Git root</span>
+                <code>{repo.repoRoot}</code>
+              </article>
+              <article className="meta-card">
+                <span className="meta-label">Current branch</span>
+                <strong>{repo.currentBranch || "Detached HEAD"}</strong>
+              </article>
+              <article className="meta-card">
+                <span className="meta-label">Known refs</span>
+                <strong>{repo.branches.length}</strong>
+              </article>
+            </div>
+          ) : null}
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Branches</h2>
+              <p>Pick the base and target before opening the review screen.</p>
+            </div>
+          </div>
+
+          <form className="compare-form" onSubmit={handleCompare}>
+            <label>
+              <span>Base branch</span>
+              <input
+                list="branch-options"
+                value={baseBranch}
+                onChange={(event) => setBaseBranch(event.currentTarget.value)}
+                placeholder="main"
+              />
+            </label>
+
+            <label>
+              <span>Target branch</span>
+              <input
+                list="branch-options"
+                value={targetBranch}
+                onChange={(event) => setTargetBranch(event.currentTarget.value)}
+                placeholder={repo?.currentBranch || "feature/my-change"}
+              />
+            </label>
+
+            <button type="submit" disabled={isComparing || isLoadingRepo}>
+              {isComparing ? "Comparing..." : "Open review"}
+            </button>
+
+            <datalist id="branch-options">
+              {repo?.branches.map((branch) => (
+                <option key={branch} value={branch} />
+              ))}
+            </datalist>
+          </form>
+
+          {error ? <p className="error">{error}</p> : null}
+
+          <div className="results-grid setup-summary-grid">
+            <article className="result-card">
               <span className="meta-label">Git root</span>
-              <code>{repo.repoRoot}</code>
+              <strong>{repo?.repoRoot || "No repository selected"}</strong>
             </article>
-            <article className="meta-card">
-              <span className="meta-label">Current branch</span>
-              <strong>{repo.currentBranch || "Detached HEAD"}</strong>
+            <article className="result-card">
+              <span className="meta-label">Base branch</span>
+              <strong>{baseBranch || "Not set"}</strong>
             </article>
-            <article className="meta-card">
-              <span className="meta-label">Known refs</span>
-              <strong>{repo.branches.length}</strong>
+            <article className="result-card">
+              <span className="meta-label">Target branch</span>
+              <strong>{targetBranch || "Not set"}</strong>
             </article>
           </div>
-        ) : null}
+
+          {diffResult ? (
+            <div className="setup-ready-bar">
+              <p className="info">A diff is ready. Open the dedicated review page.</p>
+              <button type="button" className="secondary-button" onClick={() => (window.location.hash = "/review")}>
+                Go to review
+              </button>
+            </div>
+          ) : null}
+        </section>
       </section>
-
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Compare</h2>
-            <p>Uses `git diff base...target` against the detected repository.</p>
-          </div>
-        </div>
-
-        <form className="compare-form" onSubmit={handleCompare}>
-          <label>
-            <span>Base branch</span>
-            <input
-              list="branch-options"
-              value={baseBranch}
-              onChange={(event) => setBaseBranch(event.currentTarget.value)}
-              placeholder="main"
-            />
-          </label>
-
-          <label>
-            <span>Target branch</span>
-            <input
-              list="branch-options"
-              value={targetBranch}
-              onChange={(event) => setTargetBranch(event.currentTarget.value)}
-              placeholder={repo?.currentBranch || "feature/my-change"}
-            />
-          </label>
-
-          <button type="submit" disabled={isComparing || isLoadingRepo}>
-            {isComparing ? "Comparing..." : "Show diff"}
-          </button>
-
-          <datalist id="branch-options">
-            {repo?.branches.map((branch) => (
-              <option key={branch} value={branch} />
-            ))}
-          </datalist>
-        </form>
-
-        {error ? <p className="error">{error}</p> : null}
-      </section>
-
-      {diffResult ? (
-        <>
-          <section className="panel results-grid">
-            <article className="result-card">
-              <span className="meta-label">Files changed</span>
-              <strong>{diffResult.summary.filesChanged}</strong>
-            </article>
-            <article className="result-card">
-              <span className="meta-label">Insertions</span>
-              <strong>{diffResult.summary.insertions}</strong>
-            </article>
-            <article className="result-card">
-              <span className="meta-label">Deletions</span>
-              <strong>{diffResult.summary.deletions}</strong>
-            </article>
-            <article className="result-card">
-              <span className="meta-label">Reviewed</span>
-              <strong>
-                {reviewedCount}/{parsedFiles.length || diffResult.summary.filesChanged}
-              </strong>
-            </article>
-          </section>
-
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Comment</h2>
-                <p>Generated locally from diff metadata and touched files.</p>
-              </div>
-            </div>
-            <pre className="comment-box">{diffResult.comment}</pre>
-          </section>
-
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Markdown</h2>
-                <p>Generated review document for this branch comparison.</p>
-              </div>
-              <div className="action-row">
-                <button type="button" className="secondary-button" onClick={handleCopyMarkdown}>
-                  Copy markdown
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={handleDownloadMarkdown}
-                >
-                  Download .md
-                </button>
-              </div>
-            </div>
-
-            {copyStatus ? <p className="info">{copyStatus}</p> : null}
-            <pre className="markdown-box">{markdownDocument}</pre>
-          </section>
-
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Files</h2>
-                <p>Jump between changed files and mark them reviewed.</p>
-              </div>
-              <span className="badge">
-                {reviewedCount === parsedFiles.length && parsedFiles.length > 0
-                  ? "All reviewed"
-                  : "Review in progress"}
-              </span>
-            </div>
-
-            {parsedFiles.length > 0 ? (
-              <div className="file-list">
-                {parsedFiles.map((file, index) => {
-                  const reviewed = reviewedFiles.includes(fileReviewKey(file));
-
-                  return (
-                    <article
-                      key={file.cacheKey || `${file.name}-${index}`}
-                      className={`file-chip ${reviewed ? "is-reviewed" : ""}`}
-                    >
-                      <a href={`#diff-${index}`} className="file-link">
-                        <span className="file-path">{fileLabel(file)}</span>
-                        <span className="file-type">{file.type}</span>
-                      </a>
-                      <button
-                        type="button"
-                        className="review-toggle"
-                        onClick={() => toggleReviewed(file)}
-                      >
-                        {reviewed ? "Reviewed" : "Mark reviewed"}
-                      </button>
-                    </article>
-                  );
-                })}
-              </div>
-            ) : (
-              <p className="empty-state">No individual files were parsed from the patch.</p>
-            )}
-          </section>
-
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Rendered diff</h2>
-                <p>Each file is rendered with the real `@pierre/diffs` React component.</p>
-              </div>
-            </div>
-
-            {renderError ? <p className="error">{renderError}</p> : null}
-
-            {parsedFiles.length > 0 ? (
-              <div className="rendered-diffs">
-                {parsedFiles.map((file, index) => {
-                  const reviewed = reviewedFiles.includes(fileReviewKey(file));
-
-                  return (
-                    <section
-                      key={file.cacheKey || `${file.name}-render-${index}`}
-                      id={`diff-${index}`}
-                      className={`diff-card ${reviewed ? "is-reviewed" : ""}`}
-                    >
-                      <div className="diff-card-meta">
-                        <span className="meta-label">File</span>
-                        <strong>{fileLabel(file)}</strong>
-                      </div>
-
-                      <FileDiff
-                        fileDiff={file}
-                        options={DIFF_OPTIONS}
-                        disableWorkerPool
-                        renderHeaderMetadata={(fileDiff) => {
-                          const currentReviewed = reviewedFiles.includes(fileReviewKey(fileDiff));
-
-                          return (
-                            <button
-                              type="button"
-                              className={`inline-review-toggle ${currentReviewed ? "is-reviewed" : ""}`}
-                              onClick={() => toggleReviewed(fileDiff)}
-                            >
-                              {currentReviewed ? "Reviewed" : "Mark reviewed"}
-                            </button>
-                          );
-                        }}
-                      />
-                    </section>
-                  );
-                })}
-              </div>
-            ) : (
-              <p className="empty-state">
-                {diffResult.diff ? "No renderable files were found in this diff." : "No changes found."}
-              </p>
-            )}
-          </section>
-
-          <details className="panel raw-diff-panel">
-            <summary>Raw patch</summary>
-            <pre className="diff-box">{diffResult.diff || "No changes found."}</pre>
-          </details>
-        </>
-      ) : null}
     </main>
   );
+}
+
+function buildLineAnnotations(
+  comments: StoredLineComment[],
+  draft: DraftLineComment | null,
+): DiffLineAnnotation<AnnotationMetadata>[] {
+  const annotations: DiffLineAnnotation<AnnotationMetadata>[] = comments
+    .filter((comment) => comment.id !== draft?.commentId)
+    .map((comment) => ({
+      side: comment.side,
+      lineNumber: comment.startLine,
+      metadata: {
+        kind: "stored",
+        commentId: comment.id,
+        body: comment.body,
+      },
+    }));
+
+  if (draft) {
+    annotations.push({
+      side: draft.side,
+      lineNumber: draft.startLine,
+      metadata: {
+        kind: "draft",
+        commentId: draft.commentId,
+        body: draft.body,
+      },
+    });
+  }
+
+  return annotations;
+}
+
+function getFileChangeStats(file: FileDiffMetadata) {
+  let additions = 0;
+  let deletions = 0;
+
+  for (const hunk of file.hunks) {
+    additions += hunk.additionLines;
+    deletions += hunk.deletionLines;
+  }
+
+  return { additions, deletions };
+}
+
+function createCommentId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+
+  return `comment-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function safelyParseReviewedFiles(value: string) {
   try {
     const parsed = JSON.parse(value);
     return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function safelyParseLineComments(value: string) {
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed)
+      ? parsed.filter(
+          (entry): entry is StoredLineComment =>
+            typeof entry?.id === "string" &&
+            typeof entry?.fileKey === "string" &&
+            typeof entry?.fileLabel === "string" &&
+            (entry?.side === "additions" || entry?.side === "deletions") &&
+            typeof entry?.startLine === "number" &&
+            typeof entry?.endLine === "number" &&
+            typeof entry?.body === "string",
+        )
+      : [];
   } catch {
     return [];
   }
@@ -554,6 +1517,7 @@ function buildMarkdownReview({
   comment,
   files,
   reviewedFiles,
+  lineComments,
 }: {
   repoRoot: string;
   base: string;
@@ -562,6 +1526,7 @@ function buildMarkdownReview({
   comment: string;
   files: FileDiffMetadata[];
   reviewedFiles: string[];
+  lineComments: StoredLineComment[];
 }) {
   const lines = [
     `# Review: ${target} vs ${base}`,
@@ -592,7 +1557,68 @@ function buildMarkdownReview({
     }
   }
 
+  lines.push("", "## Inline Comments", "");
+
+  if (lineComments.length === 0) {
+    lines.push("- No inline comments.");
+    return lines.join("\n");
+  }
+
+  for (const file of files) {
+    const comments = lineComments
+      .filter((entry) => entry.fileKey === fileReviewKey(file))
+      .sort((left, right) => {
+        if (left.startLine !== right.startLine) {
+          return left.startLine - right.startLine;
+        }
+
+        if (left.endLine !== right.endLine) {
+          return left.endLine - right.endLine;
+        }
+
+        if (left.side !== right.side) {
+          return left.side.localeCompare(right.side);
+        }
+
+        return left.id.localeCompare(right.id);
+      });
+
+    if (comments.length === 0) {
+      continue;
+    }
+
+    lines.push(`### \`${fileLabel(file)}\``, "");
+
+    for (const entry of comments) {
+      const marker = formatRangeLabel(entry);
+      lines.push(`- \`${marker}\` ${toInlineMarkdown(entry.body)}`);
+    }
+
+    lines.push("");
+  }
+
   return lines.join("\n");
+}
+
+function toInlineMarkdown(value: string) {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function formatRangeLabel(comment: Pick<DraftLineComment, "side" | "startLine" | "endLine">) {
+  const prefix = comment.side === "additions" ? "+" : "-";
+  if (comment.startLine === comment.endLine) {
+    return `${prefix}${comment.startLine}`;
+  }
+
+  return `${prefix}${comment.startLine}-${prefix}${comment.endLine}`;
+}
+
+function formatStoredRangeLabel(
+  commentId: string | undefined,
+  comments: StoredLineComment[],
+) {
+  const comment = comments.find((entry) => entry.id === commentId);
+  return comment ? formatRangeLabel(comment) : "Comment";
 }
 
 export default App;
