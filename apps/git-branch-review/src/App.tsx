@@ -1,6 +1,7 @@
 import {
   FormEvent,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -8,9 +9,9 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  type GetHoveredLineResult,
   parsePatchFiles,
   type DiffLineAnnotation,
-  type FileContents,
   type FileDiffMetadata,
   type OnDiffLineClickProps,
   type SelectedLineRange,
@@ -22,7 +23,7 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar"
 import {
-  MultiFileDiff,
+  FileDiff,
   WorkerPoolContextProvider,
 } from "@pierre/diffs/react";
 import { AppSidebar, type ReviewSidebarFile } from "./components/app-sidebar";
@@ -87,6 +88,17 @@ type DiffPointerLocation = {
   side: SelectionSide;
 };
 
+type DiffScrollSnapshot = {
+  fileKey: string;
+  shellLeft: number;
+  shellTop: number;
+  panes: Array<{
+    key: "deletions" | "additions" | "unified";
+    left: number;
+    top: number;
+  }>;
+};
+
 const DIFF_OPTIONS = {
   theme: { dark: "pierre-dark", light: "pierre-light" },
   diffStyle: "split",
@@ -96,9 +108,17 @@ const DIFF_OPTIONS = {
 
 const DIFF_DEBUG = false;
 const RECENT_COMPARISONS_KEY = "git-branch-review-recent-comparisons";
-
+const LARGE_DIFF_LINE_THRESHOLD = 200;
 const HIGHLIGHTER_LANGS = ["typescript", "javascript", "css", "html"] as const;
 const DIFF_UNSAFE_CSS = `
+  pre,
+  code,
+  [data-line-content],
+  [data-column-number] {
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
   [data-gutter-utility-slot] {
     left: 6px;
     right: auto;
@@ -115,11 +135,11 @@ const DIFF_UNSAFE_CSS = `
     width: 18px;
     height: 18px;
     margin-right: 0;
-    border: 1px solid rgba(113, 221, 174, 0.55);
+    border: 1px solid rgba(111, 171, 101, 0.42);
     border-radius: 999px;
-    background: rgba(7, 12, 10, 0.95);
-    color: #71ddae;
-    box-shadow: 0 0 0 1px rgba(113, 221, 174, 0.12);
+    background: #171b1f;
+    color: #8dcf81;
+    box-shadow: 0 0 0 1px rgba(111, 171, 101, 0.08);
   }
 `;
 
@@ -240,24 +260,12 @@ function sanitizeFileSegment(value: string) {
   return value.replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "") || "review";
 }
 
-function buildVirtualFile(
-  file: FileDiffMetadata | undefined,
-  side: "old" | "new",
-): FileContents | null {
+function isLargeDiffFile(file: FileDiffMetadata | undefined) {
   if (!file) {
-    return null;
+    return false;
   }
 
-  const isOld = side === "old";
-  const lines = isOld ? file.deletionLines : file.additionLines;
-  const name = isOld ? file.prevName || file.name : file.name;
-
-  return {
-    name,
-    contents: lines.join("\n"),
-    lang: file.lang,
-    cacheKey: `${file.cacheKey || fileReviewKey(file)}:${side}`,
-  };
+  return file.additionLines.length + file.deletionLines.length >= LARGE_DIFF_LINE_THRESHOLD;
 }
 
 function commentStorageKey(repoRoot: string, base: string, target: string) {
@@ -290,6 +298,12 @@ function App() {
   const [error, setError] = useState("");
   const [renderError, setRenderError] = useState("");
   const [recentComparisons, setRecentComparisons] = useState<RecentComparison[]>([]);
+  const diffShellRef = useRef<HTMLDivElement | null>(null);
+  const diffScrollSnapshotRef = useRef<DiffScrollSnapshot | null>(null);
+  const handleLineSelectedRef = useRef<(range: SelectedLineRange | null) => void>(() => {});
+  const startCustomGutterDragRef = useRef<
+    (anchor: DiffPointerLocation, event: PointerEvent) => void
+  >(() => {});
   const customGutterDragRef = useRef<{
     anchor: DiffPointerLocation;
     move: (event: PointerEvent) => void;
@@ -602,14 +616,6 @@ function App() {
   }
 
   const selectedFile = parsedFiles[selectedFileIndex];
-  const selectedOldFile = useMemo(
-    () => buildVirtualFile(selectedFile, "old"),
-    [selectedFile],
-  );
-  const selectedNewFile = useMemo(
-    () => buildVirtualFile(selectedFile, "new"),
-    [selectedFile],
-  );
   const sidebarFiles = useMemo<ReviewSidebarFile[]>(
     () =>
       parsedFiles.map((file, index) => {
@@ -627,8 +633,56 @@ function App() {
   );
   const selectedFileStats = selectedFile ? getFileChangeStats(selectedFile) : null;
   const selectedFileKey = selectedFile ? fileReviewKey(selectedFile) : "";
-  const selectedFileComments = lineComments.filter((comment) => comment.fileKey === selectedFileKey);
-  const selectedFileAnnotations = buildLineAnnotations(selectedFileComments, draftComment);
+  const selectedFileComments = useMemo(
+    () => lineComments.filter((comment) => comment.fileKey === selectedFileKey),
+    [lineComments, selectedFileKey],
+  );
+  const isLargeSelectedFile = isLargeDiffFile(selectedFile);
+  const selectedFileAnnotations = useMemo(
+    () =>
+      buildLineAnnotations(
+        selectedFileComments,
+        isLargeSelectedFile ? null : draftComment,
+      ),
+    [draftComment, isLargeSelectedFile, selectedFileComments],
+  );
+
+  function getDiffScrollTargets() {
+    const host = diffShellRef.current?.querySelector("diffs-container");
+    if (!(host instanceof HTMLElement) || !host.shadowRoot) {
+      return [];
+    }
+
+    const root = host.shadowRoot;
+    const panes = [
+      ["deletions", root.querySelector<HTMLElement>("code[data-deletions]")] as const,
+      ["additions", root.querySelector<HTMLElement>("code[data-additions]")] as const,
+      ["unified", root.querySelector<HTMLElement>("code[data-unified]")] as const,
+    ];
+
+    return panes
+      .filter((entry): entry is readonly ["deletions" | "additions" | "unified", HTMLElement] =>
+        entry[1] instanceof HTMLElement,
+      )
+      .map(([key, element]) => ({ key, element }));
+  }
+
+  function captureDiffScrollSnapshot() {
+    if (!selectedFileKey) {
+      return;
+    }
+
+    diffScrollSnapshotRef.current = {
+      fileKey: selectedFileKey,
+      shellLeft: diffShellRef.current?.scrollLeft ?? 0,
+      shellTop: diffShellRef.current?.scrollTop ?? 0,
+      panes: getDiffScrollTargets().map(({ key, element }) => ({
+        key,
+        left: element.scrollLeft,
+        top: element.scrollTop,
+      })),
+    };
+  }
 
   useEffect(() => {
     if (isCustomGutterDraggingRef.current) {
@@ -700,6 +754,54 @@ function App() {
       isCustomGutterDraggingRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (page !== "review" || !selectedFileKey) {
+      return;
+    }
+
+    captureDiffScrollSnapshot();
+
+    const handlePaneScroll = () => {
+      captureDiffScrollSnapshot();
+    };
+
+    const shell = diffShellRef.current;
+    const targets = getDiffScrollTargets();
+    shell?.addEventListener("scroll", handlePaneScroll, { passive: true });
+    for (const { element } of targets) {
+      element.addEventListener("scroll", handlePaneScroll, { passive: true });
+    }
+
+    return () => {
+      shell?.removeEventListener("scroll", handlePaneScroll);
+      for (const { element } of targets) {
+        element.removeEventListener("scroll", handlePaneScroll);
+      }
+    };
+  }, [page, selectedFileKey, selectedRange, draftComment, lineComments]);
+
+  useLayoutEffect(() => {
+    const snapshot = diffScrollSnapshotRef.current;
+    if (!snapshot || snapshot.fileKey !== selectedFileKey) {
+      return;
+    }
+
+    if (diffShellRef.current) {
+      diffShellRef.current.scrollLeft = snapshot.shellLeft;
+      diffShellRef.current.scrollTop = snapshot.shellTop;
+    }
+
+    for (const { key, left, top } of snapshot.panes) {
+      const target = getDiffScrollTargets().find((pane) => pane.key === key)?.element;
+      if (!target) {
+        continue;
+      }
+
+      target.scrollLeft = left;
+      target.scrollTop = top;
+    }
+  }, [selectedFileKey, selectedRange, draftComment, lineComments]);
 
   function openDraftForLine(
     side: DraftLineComment["side"],
@@ -884,6 +986,48 @@ function App() {
     window.addEventListener("pointercancel", end, true);
   }
 
+  handleLineSelectedRef.current = handleLineSelected;
+  startCustomGutterDragRef.current = startCustomGutterDrag;
+
+  const diffOptions = useMemo(
+    () =>
+      ({
+        ...DIFF_OPTIONS,
+        overflow: isLargeSelectedFile ? "wrap" : DIFF_OPTIONS.overflow,
+        unsafeCSS: DIFF_UNSAFE_CSS,
+        enableGutterUtility: true,
+        enableLineSelection: true,
+        onLineSelected: (range: SelectedLineRange | null) => {
+          handleLineSelectedRef.current(range);
+        },
+        renderGutterUtility: (
+          getHoveredRow: () => GetHoveredLineResult<"diff"> | undefined,
+        ) => {
+          const hoveredRow = getHoveredRow();
+          if (!hoveredRow) {
+            return null;
+          }
+
+          const button = document.createElement("button");
+          button.type = "button";
+          button.setAttribute("data-utility-button", "");
+          button.textContent = "+";
+          button.addEventListener("pointerdown", (event) => {
+            startCustomGutterDragRef.current(
+              {
+                lineNumber: hoveredRow.lineNumber,
+                side: hoveredRow.side,
+              },
+              event,
+            );
+          });
+
+          return button;
+        },
+      }) as const,
+    [isLargeSelectedFile],
+  );
+
   function handleSaveDraftComment() {
     if (!draftComment) {
       return;
@@ -966,7 +1110,7 @@ function App() {
               reviewedCount={reviewedCount}
               onSelectFile={handleSelectFile}
             />
-            <SidebarInset>
+            <SidebarInset className="review-sidebar-inset">
               <div className="review-toolbar">
                 <div className="review-toolbar-main">
                   <button type="button" className="secondary-button" onClick={handleBackToSetup}>
@@ -1019,8 +1163,11 @@ function App() {
                       </div>
                     </div>
 
-                    <div className="single-diff-shell review-diff-shell">
-                      {selectedOldFile && selectedNewFile ? (
+                    <div
+                      ref={diffShellRef}
+                      className={`single-diff-shell review-diff-shell ${isLargeSelectedFile ? "is-wrap-overflow" : ""}`}
+                    >
+                      {selectedFile ? (
                         <WorkerPoolContextProvider
                           poolOptions={{ workerFactory }}
                           highlighterOptions={{
@@ -1028,39 +1175,10 @@ function App() {
                             langs: [...HIGHLIGHTER_LANGS],
                           }}
                         >
-                          <MultiFileDiff
-                            oldFile={selectedOldFile}
-                            newFile={selectedNewFile}
-                            options={{
-                              ...DIFF_OPTIONS,
-                              unsafeCSS: DIFF_UNSAFE_CSS,
-                              enableGutterUtility: true,
-                              enableLineSelection: true,
-                              onLineSelected: handleLineSelected,
-                              renderGutterUtility: (getHoveredRow) => {
-                                const hoveredRow = getHoveredRow();
-                                if (!hoveredRow) {
-                                  return null;
-                                }
-
-                                const button = document.createElement("button");
-                                button.type = "button";
-                                button.setAttribute("data-utility-button", "");
-                                button.textContent = "+";
-                                button.addEventListener("pointerdown", (event) => {
-                                  startCustomGutterDrag(
-                                    {
-                                      lineNumber: hoveredRow.lineNumber,
-                                      side: hoveredRow.side,
-                                    },
-                                    event,
-                                  );
-                                });
-
-                                return button;
-                              },
-                            }}
-                            selectedLines={selectedRange}
+                          <FileDiff
+                            fileDiff={selectedFile}
+                            options={diffOptions}
+                            selectedLines={isLargeSelectedFile ? null : selectedRange}
                             lineAnnotations={selectedFileAnnotations}
                             renderAnnotation={(annotation) => {
                               if (annotation.metadata.kind === "draft" && draftComment) {
@@ -1082,7 +1200,6 @@ function App() {
                                           );
                                         }}
                                         placeholder="Add an inline comment"
-                                        autoFocus
                                       />
                                       <div className="line-comment-actions">
                                         <button
@@ -1151,6 +1268,50 @@ function App() {
                       <p className="diff-attribution">
                         Diff rendering by <a href="https://diffs.com" target="_blank" rel="noreferrer">Diffs from Pierre</a>.
                       </p>
+                      {isLargeSelectedFile && draftComment ? (
+                        <div className="draft-comment-panel">
+                          <div className="line-comment">
+                            <div className="line-comment-meta">
+                              <span>{draftRangeLabel}</span>
+                              <span>{draftComment.commentId ? "Editing" : "Draft"}</span>
+                            </div>
+                            <div className="line-comment-editor">
+                              <textarea
+                                value={draftComment.body}
+                                onChange={(event) => {
+                                  const nextBody = event.currentTarget.value;
+                                  setDraftComment((current) =>
+                                    current
+                                      ? { ...current, body: nextBody }
+                                      : current,
+                                  );
+                                }}
+                                placeholder="Add an inline comment"
+                              />
+                              <div className="line-comment-actions">
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  onClick={() => {
+                                    setDraftComment(null);
+                                    setSelectedRange(null);
+                                  }}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  className="compare-submit"
+                                  onClick={handleSaveDraftComment}
+                                  disabled={!draftComment.body.trim()}
+                                >
+                                  {draftComment.commentId ? "Save changes" : "Add comment"}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   </>
                 ) : (
@@ -1170,178 +1331,161 @@ function App() {
 
   return (
     <main className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(126,154,98,0.08),_transparent_24%),linear-gradient(180deg,_#141518_0%,_#16181b_46%,_#181a1d_100%)] px-4 py-6 text-foreground sm:px-6 sm:py-10">
-      <div className="mx-auto flex min-h-[calc(100vh-5rem)] max-w-7xl items-start justify-center">
-        <section className="grid w-full max-w-5xl gap-6 lg:grid-cols-[1.2fr_0.8fr]">
-          <div className="rounded-[28px] border border-white/6 bg-[#17181b] p-6 shadow-[0_20px_60px_rgba(0,0,0,0.28)] sm:p-8">
-            <div className="mb-6 space-y-2">
-              <p className="text-xs font-semibold uppercase tracking-[0.35em] text-[#9ac94b]">
-                Git Branch Review
-              </p>
-              <h1 className="max-w-2xl text-3xl font-semibold tracking-tight text-white md:text-[2.35rem] md:leading-[1.02]">
-                Compare branches.
-              </h1>
-              <p className="max-w-xl text-sm leading-6 text-[#94979d]">
-                Select a repository, choose two branches, and open the review workspace.
-              </p>
-            </div>
+      <div className="mx-auto flex min-h-[calc(100vh-5rem)] max-w-7xl items-center justify-center">
+        <section className="w-full max-w-2xl rounded-[28px] border border-white/6 bg-[#17181b] p-6 shadow-[0_20px_60px_rgba(0,0,0,0.28)] sm:p-8">
+          <div className="space-y-2 text-center">
+            <p className="text-xs font-semibold uppercase tracking-[0.35em] text-[#9ac94b]">
+              Git Branch Review
+            </p>
+            <h1 className="text-3xl font-semibold tracking-tight text-white md:text-[2.35rem] md:leading-[1.02]">
+              Compare branches
+            </h1>
+            <p className="mx-auto max-w-lg text-sm leading-6 text-[#94979d]">
+              Pick a repository, choose two branches, and open the review workspace.
+            </p>
+          </div>
 
-            <div className="grid gap-6">
-              <div className="rounded-[24px] border border-white/6 bg-[#1d1f22] p-5">
-                <div className="mb-4 flex items-center justify-between gap-4">
-                  <div>
-                    <h2 className="text-lg font-semibold text-white">Repository</h2>
-                    <p className="text-sm text-[#878b92]">
-                      Select a repository and inspect the detected Git root.
-                    </p>
-                  </div>
-                  {isLoadingRepo ? <span className="badge">Loading…</span> : null}
-                </div>
-
-                <div className="repo-picker">
-                  <label>
-                    <span>Repository path</span>
-                    <input
-                      value={repoPathInput}
-                      onChange={(event) => setRepoPathInput(event.currentTarget.value)}
-                      placeholder="/path/to/repository"
-                    />
-                  </label>
-                  <button type="button" className="secondary-button" onClick={handleUseRepo}>
-                    Use repo
-                  </button>
-                  <button type="button" className="secondary-button" onClick={handlePickRepo}>
-                    Browse folder
-                  </button>
-                </div>
-
-                {repo ? (
-                  <div className="meta-grid">
-                    <article className="meta-card">
-                      <span className="meta-label">PWD</span>
-                      <code>{repo.cwd}</code>
-                    </article>
-                    <article className="meta-card">
-                      <span className="meta-label">Git root</span>
-                      <code>{repo.repoRoot}</code>
-                    </article>
-                    <article className="meta-card">
-                      <span className="meta-label">Current branch</span>
-                      <strong>{repo.currentBranch || "Detached HEAD"}</strong>
-                    </article>
-                    <article className="meta-card">
-                      <span className="meta-label">Known refs</span>
-                      <strong>{repo.branches.length}</strong>
-                    </article>
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="rounded-[24px] border border-white/6 bg-[#1d1f22] p-5">
-                <div className="mb-4">
-                  <h2 className="text-lg font-semibold text-white">Branches</h2>
+          <div className="mt-8 space-y-5">
+            <div className="rounded-[24px] border border-white/6 bg-[#1d1f22] p-5">
+              <div className="mb-4 flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-white">Repository</h2>
                   <p className="text-sm text-[#878b92]">
-                    Pick the base and target branch before opening the review workspace.
+                    Select the repo you want to review.
                   </p>
                 </div>
+                {isLoadingRepo ? <span className="badge">Loading…</span> : null}
+              </div>
 
-                <form className="compare-form" onSubmit={handleCompare}>
-                  <label>
-                    <span>Base branch</span>
-                    <input
-                      list="branch-options"
-                      value={baseBranch}
-                      onChange={(event) => setBaseBranch(event.currentTarget.value)}
-                      placeholder="main"
-                    />
-                  </label>
+              <div className="repo-picker">
+                <label>
+                  <span>Repository path</span>
+                  <input
+                    value={repoPathInput}
+                    onChange={(event) => setRepoPathInput(event.currentTarget.value)}
+                    placeholder="/path/to/repository"
+                  />
+                </label>
+                <button type="button" className="secondary-button" onClick={handleUseRepo}>
+                  Use repo
+                </button>
+                <button type="button" className="secondary-button" onClick={handlePickRepo}>
+                  Browse
+                </button>
+              </div>
 
-                  <label>
-                    <span>Target branch</span>
-                    <input
-                      list="branch-options"
-                      value={targetBranch}
-                      onChange={(event) => setTargetBranch(event.currentTarget.value)}
-                      placeholder={repo?.currentBranch || "feature/my-change"}
-                    />
-                  </label>
-
-                  <button type="submit" disabled={isComparing || isLoadingRepo}>
-                    {isComparing ? "Comparing..." : "Open review"}
-                  </button>
-
-                  <datalist id="branch-options">
-                    {repo?.branches.map((branch) => (
-                      <option key={branch} value={branch} />
-                    ))}
-                  </datalist>
-                </form>
-
-                {error ? <p className="error">{error}</p> : null}
-
-                <div className="results-grid setup-summary-grid">
+              {repo ? (
+                <div className="results-grid">
                   <article className="result-card">
                     <span className="meta-label">Git root</span>
-                    <strong>{repo?.repoRoot || "No repository selected"}</strong>
+                    <strong>{repo.repoRoot}</strong>
                   </article>
                   <article className="result-card">
-                    <span className="meta-label">Base branch</span>
-                    <strong>{baseBranch || "Not set"}</strong>
+                    <span className="meta-label">Current branch</span>
+                    <strong>{repo.currentBranch || "Detached HEAD"}</strong>
                   </article>
                   <article className="result-card">
-                    <span className="meta-label">Target branch</span>
-                    <strong>{targetBranch || "Not set"}</strong>
+                    <span className="meta-label">Known refs</span>
+                    <strong>{repo.branches.length}</strong>
                   </article>
                 </div>
+              ) : null}
+            </div>
 
-                {diffResult ? (
-                  <div className="setup-ready-bar">
-                    <p className="info">A diff is ready. Open the dedicated review page.</p>
-                    <button type="button" className="secondary-button" onClick={() => (window.location.hash = "/review")}>
-                      Go to review
+            <div className="rounded-[24px] border border-white/6 bg-[#1d1f22] p-5">
+              <div className="mb-4">
+                <h2 className="text-lg font-semibold text-white">Branches</h2>
+                <p className="text-sm text-[#878b92]">
+                  Choose the two branches to compare.
+                </p>
+              </div>
+
+              <form className="compare-form" onSubmit={handleCompare}>
+                <label>
+                  <span>Base branch</span>
+                  <input
+                    list="branch-options"
+                    value={baseBranch}
+                    onChange={(event) => setBaseBranch(event.currentTarget.value)}
+                    placeholder="main"
+                  />
+                </label>
+
+                <label>
+                  <span>Target branch</span>
+                  <input
+                    list="branch-options"
+                    value={targetBranch}
+                    onChange={(event) => setTargetBranch(event.currentTarget.value)}
+                    placeholder={repo?.currentBranch || "feature/my-change"}
+                  />
+                </label>
+
+                <button type="submit" disabled={isComparing || isLoadingRepo}>
+                  {isComparing ? "Comparing..." : "Open review"}
+                </button>
+
+                <datalist id="branch-options">
+                  {repo?.branches.map((branch) => (
+                    <option key={branch} value={branch} />
+                  ))}
+                </datalist>
+              </form>
+
+              {error ? <p className="error">{error}</p> : null}
+
+              {diffResult ? (
+                <div className="setup-ready-bar">
+                  <p className="info">A diff is ready. Open the dedicated review page.</p>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => (window.location.hash = "/review")}
+                  >
+                    Go to review
+                  </button>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="rounded-[24px] border border-white/6 bg-[#1d1f22] p-5">
+              <div className="mb-4">
+                <h2 className="text-lg font-semibold text-white">Recent comparisons</h2>
+                <p className="text-sm text-[#878b92]">
+                  Reopen a saved branch pair.
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                {recentComparisons.length > 0 ? (
+                  recentComparisons.map((entry) => (
+                    <button
+                      key={`${entry.repoRoot}:${entry.base}:${entry.target}`}
+                      type="button"
+                      className="flex w-full flex-col items-start gap-2 rounded-[22px] border border-white/6 bg-[#1b1d20] px-4 py-4 text-left transition hover:border-white/10 hover:bg-[#202226]"
+                      onClick={() => void handleRunRecentComparison(entry)}
+                    >
+                      <div className="flex w-full items-center justify-between gap-4">
+                        <span className="text-sm font-medium text-white">
+                          {entry.base} to {entry.target}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {new Date(entry.timestamp).toLocaleDateString()}
+                        </span>
+                      </div>
+                      <span className="truncate text-xs text-muted-foreground">
+                        {entry.repoRoot}
+                      </span>
                     </button>
+                  ))
+                ) : (
+                  <div className="rounded-[22px] border border-dashed border-white/8 bg-[#1b1d20] px-4 py-6 text-sm text-[#8b9097]">
+                    No previous comparisons yet.
                   </div>
-                ) : null}
+                )}
               </div>
             </div>
           </div>
-
-          <aside className="rounded-[28px] border border-white/6 bg-[#15171a] p-6 shadow-[0_18px_55px_rgba(0,0,0,0.24)]">
-            <div className="mb-5">
-              <h2 className="text-xl font-semibold text-white">Recent comparisons</h2>
-              <p className="mt-2 text-sm leading-6 text-[#8b9097]">
-                Reopen a saved branch pair.
-              </p>
-            </div>
-
-            <div className="space-y-3">
-              {recentComparisons.length > 0 ? (
-                recentComparisons.map((entry) => (
-                  <button
-                    key={`${entry.repoRoot}:${entry.base}:${entry.target}`}
-                    type="button"
-                    className="flex w-full flex-col items-start gap-2 rounded-[22px] border border-white/6 bg-[#1b1d20] px-4 py-4 text-left transition hover:border-white/10 hover:bg-[#202226]"
-                    onClick={() => void handleRunRecentComparison(entry)}
-                  >
-                    <div className="flex w-full items-center justify-between gap-4">
-                      <span className="text-sm font-medium text-white">
-                        {entry.base} to {entry.target}
-                      </span>
-                      <span className="text-xs text-muted-foreground">
-                        {new Date(entry.timestamp).toLocaleDateString()}
-                      </span>
-                    </div>
-                    <span className="truncate text-xs text-muted-foreground">
-                      {entry.repoRoot}
-                    </span>
-                  </button>
-                ))
-              ) : (
-                <div className="rounded-[22px] border border-dashed border-white/8 bg-[#1b1d20] px-4 py-6 text-sm text-[#8b9097]">
-                  No previous comparisons yet. Open a review once and it will show up here.
-                </div>
-              )}
-            </div>
-          </aside>
         </section>
       </div>
     </main>
