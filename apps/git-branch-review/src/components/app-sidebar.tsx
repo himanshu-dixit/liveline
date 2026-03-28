@@ -2,10 +2,21 @@
 
 import * as React from "react"
 import {
+  BracesIcon,
+  ChevronDownIcon,
   CheckCircle2Icon,
+  DatabaseIcon,
+  FileArchiveIcon,
+  FileAudioIcon,
   FileCode2Icon,
-  GitBranchIcon,
-  SearchIcon,
+  FileImageIcon,
+  FileJsonIcon,
+  FileSpreadsheetIcon,
+  FileSymlinkIcon,
+  FileTextIcon,
+  FileVideoIcon,
+  GlobeIcon,
+  type LucideIcon,
 } from "lucide-react"
 import {
   Sidebar,
@@ -13,13 +24,12 @@ import {
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
-  SidebarHeader,
+  SidebarInput,
   SidebarMenu,
   SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
-  SidebarSeparator,
 } from "@/components/ui/sidebar"
 
 export type ReviewSidebarFile = {
@@ -35,25 +45,142 @@ type AppSidebarProps = React.ComponentProps<typeof Sidebar> & {
   baseBranch: string
   targetBranch: string
   files: ReviewSidebarFile[]
-  reviewedCount: number
   onSelectFile: (index: number) => void
 }
 
+function getFileIcon(path: string): LucideIcon {
+  const normalizedPath = path.toLowerCase()
+  const fileName = normalizedPath.split("/").pop() || normalizedPath
+
+  if (
+    fileName === "dockerfile" ||
+    fileName.endsWith(".rb") ||
+    fileName.endsWith(".erb") ||
+    fileName.endsWith(".rake") ||
+    fileName.endsWith(".gemspec") ||
+    fileName.endsWith(".js") ||
+    fileName.endsWith(".jsx") ||
+    fileName.endsWith(".ts") ||
+    fileName.endsWith(".tsx") ||
+    fileName.endsWith(".py") ||
+    fileName.endsWith(".go") ||
+    fileName.endsWith(".java") ||
+    fileName.endsWith(".php") ||
+    fileName.endsWith(".sh")
+  ) {
+    return FileCode2Icon
+  }
+
+  if (
+    fileName.endsWith(".json") ||
+    fileName.endsWith(".jsonl") ||
+    fileName.endsWith(".yaml") ||
+    fileName.endsWith(".yml") ||
+    fileName.endsWith(".toml")
+  ) {
+    return FileJsonIcon
+  }
+
+  if (
+    fileName.endsWith(".sql") ||
+    fileName.endsWith(".sqlite") ||
+    fileName.endsWith(".db")
+  ) {
+    return DatabaseIcon
+  }
+
+  if (
+    fileName.endsWith(".css") ||
+    fileName.endsWith(".scss") ||
+    fileName.endsWith(".html") ||
+    fileName.endsWith(".htm")
+  ) {
+    return GlobeIcon
+  }
+
+  if (
+    fileName.endsWith(".md") ||
+    fileName.endsWith(".txt") ||
+    fileName.endsWith(".log")
+  ) {
+    return FileTextIcon
+  }
+
+  if (
+    fileName.endsWith(".csv") ||
+    fileName.endsWith(".tsv") ||
+    fileName.endsWith(".xlsx")
+  ) {
+    return FileSpreadsheetIcon
+  }
+
+  if (
+    fileName.endsWith(".png") ||
+    fileName.endsWith(".jpg") ||
+    fileName.endsWith(".jpeg") ||
+    fileName.endsWith(".gif") ||
+    fileName.endsWith(".svg") ||
+    fileName.endsWith(".webp")
+  ) {
+    return FileImageIcon
+  }
+
+  if (
+    fileName.endsWith(".mp4") ||
+    fileName.endsWith(".mov") ||
+    fileName.endsWith(".webm")
+  ) {
+    return FileVideoIcon
+  }
+
+  if (
+    fileName.endsWith(".mp3") ||
+    fileName.endsWith(".wav") ||
+    fileName.endsWith(".ogg")
+  ) {
+    return FileAudioIcon
+  }
+
+  if (
+    fileName.endsWith(".zip") ||
+    fileName.endsWith(".tar") ||
+    fileName.endsWith(".gz") ||
+    fileName.endsWith(".tgz")
+  ) {
+    return FileArchiveIcon
+  }
+
+  if (
+    fileName.endsWith(".lock") ||
+    fileName.endsWith(".env") ||
+    fileName.includes("schema")
+  ) {
+    return BracesIcon
+  }
+
+  if (fileName.endsWith(".lnk") || fileName.endsWith(".symlink")) {
+    return FileSymlinkIcon
+  }
+
+  return FileCode2Icon
+}
+
 export function AppSidebar({
-  baseBranch,
-  targetBranch,
+  baseBranch: _baseBranch,
+  targetBranch: _targetBranch,
   files,
-  reviewedCount,
   onSelectFile,
   ...props
 }: AppSidebarProps) {
   const [query, setQuery] = React.useState("")
   const [view, setView] = React.useState<"all" | "pending" | "reviewed">("all")
-  const pendingCount = files.length - reviewedCount
+  const [sortBy, setSortBy] = React.useState<
+    "default" | "name" | "largest-diff" | "most-additions" | "most-deletions"
+  >("default")
   const filteredFiles = React.useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase()
 
-    return files.filter((file) => {
+    const nextFiles = files.filter((file) => {
       if (view === "pending" && file.reviewed) {
         return false
       }
@@ -68,55 +195,70 @@ export function AppSidebar({
 
       return file.path.toLowerCase().includes(normalizedQuery)
     })
-  }, [files, query, view])
+
+    const sorters = {
+      default: (left: ReviewSidebarFile, right: ReviewSidebarFile) =>
+        left.index - right.index,
+      name: (left: ReviewSidebarFile, right: ReviewSidebarFile) =>
+        left.path.localeCompare(right.path),
+      "largest-diff": (left: ReviewSidebarFile, right: ReviewSidebarFile) =>
+        right.additions +
+        right.deletions -
+        (left.additions + left.deletions),
+      "most-additions": (left: ReviewSidebarFile, right: ReviewSidebarFile) =>
+        right.additions - left.additions,
+      "most-deletions": (left: ReviewSidebarFile, right: ReviewSidebarFile) =>
+        right.deletions - left.deletions,
+    } as const
+
+    return [...nextFiles].sort(sorters[sortBy])
+  }, [files, query, sortBy, view])
 
   return (
     <Sidebar variant="inset" {...props}>
-      <SidebarHeader className="gap-3 px-3 py-4">
-        <div className="flex items-center gap-3 rounded-xl border border-sidebar-border bg-sidebar px-3 py-3">
-          <div className="flex size-10 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-            <GitBranchIcon className="size-4" />
-          </div>
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold">Git Branch Review</p>
-            <p className="truncate text-xs text-sidebar-foreground/60">
-              {baseBranch} to {targetBranch}
-            </p>
-          </div>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <div className="rounded-lg border border-sidebar-border bg-sidebar-accent px-3 py-2">
-            <p className="text-[11px] uppercase tracking-[0.18em] text-sidebar-foreground/45">
-              Scope
-            </p>
-            <p className="mt-1 text-lg font-semibold">{files.length}</p>
-            <p className="text-xs text-sidebar-foreground/55">changed files</p>
-          </div>
-          <div className="rounded-lg border border-sidebar-border bg-sidebar-accent px-3 py-2">
-            <p className="text-[11px] uppercase tracking-[0.18em] text-sidebar-foreground/45">
-              Progress
-            </p>
-            <p className="mt-1 text-lg font-semibold">
-              {reviewedCount}/{files.length || 0}
-            </p>
-            <p className="text-xs text-sidebar-foreground/55">{pendingCount} left</p>
-          </div>
-        </div>
-      </SidebarHeader>
-      <SidebarSeparator />
       <SidebarContent>
-        <SidebarGroup>
-          <SidebarGroupLabel>Review Queue</SidebarGroupLabel>
+        <SidebarGroup className="border-r border-sidebar-border px-2 pt-2">
+          <SidebarGroupLabel className="px-1 text-[11px] font-semibold uppercase tracking-[0.2em] text-sidebar-foreground/45">
+            Review Queue
+          </SidebarGroupLabel>
           <SidebarGroupContent>
-            <div className="px-2 pb-3">
-              <label className="flex items-center gap-2 rounded-lg border border-sidebar-border bg-sidebar px-3 py-2 text-sm text-sidebar-foreground/65">
-                <SearchIcon className="size-4 shrink-0" />
-                <input
-                  value={query}
-                  onChange={(event) => setQuery(event.currentTarget.value)}
-                  placeholder="Filter files"
-                  className="w-full border-0 bg-transparent text-sm text-sidebar-foreground outline-none placeholder:text-sidebar-foreground/35"
-                />
+            <div className="px-1 pb-3">
+              <SidebarInput
+                value={query}
+                onChange={(event) => setQuery(event.currentTarget.value)}
+                placeholder="Filter files"
+                className="rounded-lg border-sidebar-border bg-sidebar"
+              />
+              <label className="mt-2 flex items-center gap-2 rounded-lg border border-sidebar-border bg-sidebar px-3 py-2 text-sm text-sidebar-foreground/65">
+                <span className="text-[10px] uppercase tracking-[0.18em] text-sidebar-foreground/45">
+                  Sort
+                </span>
+                <div className="relative w-full">
+                  <select
+                    value={sortBy}
+                    onChange={(event) =>
+                      setSortBy(
+                        event.currentTarget.value as
+                          | "default"
+                          | "name"
+                          | "largest-diff"
+                          | "most-additions"
+                          | "most-deletions",
+                      )
+                    }
+                    className="w-full appearance-none border-0 bg-transparent bg-none pr-6 text-sm text-sidebar-foreground shadow-none outline-none [-webkit-appearance:none] [background-image:none]"
+                  >
+                    <option value="default">Default</option>
+                    <option value="name">Name</option>
+                    <option value="largest-diff">Largest diff</option>
+                    <option value="most-additions">Most additions</option>
+                    <option value="most-deletions">Most deletions</option>
+                  </select>
+                  <ChevronDownIcon
+                    className="pointer-events-none absolute top-1/2 right-0 size-4 -translate-y-1/2 text-sidebar-foreground/45"
+                    aria-hidden="true"
+                  />
+                </div>
               </label>
               <div className="mt-2 grid grid-cols-3 gap-2">
                 {[
@@ -152,12 +294,17 @@ export function AppSidebar({
                     {file.reviewed ? (
                       <CheckCircle2Icon className="text-emerald-500" />
                     ) : (
-                      <FileCode2Icon />
+                      React.createElement(getFileIcon(file.path), {
+                        className: "text-sidebar-foreground/75",
+                      })
                     )}
-                    <span>{file.path.split("/").pop() || file.path}</span>
+                    <span className="min-w-0 flex-1 truncate pr-12">
+                      {file.path.split("/").pop() || file.path}
+                    </span>
                   </SidebarMenuButton>
-                  <SidebarMenuBadge>
-                    +{file.additions} -{file.deletions}
+                  <SidebarMenuBadge className="right-2 h-auto min-w-0 gap-1.5 px-0 text-[11px]">
+                    <span className="text-emerald-400">+{file.additions}</span>
+                    <span className="text-rose-400">-{file.deletions}</span>
                   </SidebarMenuBadge>
                 </SidebarMenuItem>
               ))}
