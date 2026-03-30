@@ -204,6 +204,41 @@ a {
   background: rgba(255, 255, 255, 0.08);
 }
 
+.compare-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: #d3d7dd;
+  font-size: 0.92rem;
+}
+
+.compare-checkbox input {
+  width: 16px;
+  height: 16px;
+  accent-color: #8fb65a;
+}
+
+.compare-mode-panel {
+  margin-bottom: 14px;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.compare-mode-header p {
+  margin: 6px 0 0;
+  color: #979faa;
+  font-size: 0.88rem;
+}
+
+.compare-mode-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
 .compare-form label,
 .repo-picker label {
   display: flex;
@@ -295,6 +330,13 @@ a {
   border-color: rgba(89, 165, 114, 0.28);
   background: #203126;
   color: #d9f2e0;
+}
+
+.review-pill.is-deleted {
+  width: fit-content;
+  border-color: rgba(244, 114, 182, 0.26);
+  background: rgba(127, 29, 29, 0.32);
+  color: #fecdd3;
 }
 
 .compare-form button:disabled,
@@ -792,6 +834,86 @@ a {
   margin-top: 8px;
 }
 
+.comments-sheet {
+  width: min(100%, 560px);
+  max-width: 560px;
+  padding: 0;
+}
+
+.comments-sheet-header {
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.comments-sheet-header-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.comments-sheet-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 16px 16px;
+}
+
+.comments-sheet-empty {
+  margin: 16px 0 0;
+  color: #979faa;
+}
+
+.comments-sheet-group {
+  padding-top: 16px;
+}
+
+.comments-sheet-group + .comments-sheet-group {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  margin-top: 16px;
+}
+
+.comments-sheet-group-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: flex-start;
+  margin-bottom: 10px;
+}
+
+.comments-sheet-group-header h3 {
+  margin: 0;
+  font-size: 0.95rem;
+  color: #eef4ff;
+  word-break: break-word;
+}
+
+.comments-sheet-group-header span,
+.comments-sheet-card-meta {
+  color: #979faa;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.comments-sheet-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.comments-sheet-card {
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: #17191d;
+}
+
+.comments-sheet-card p {
+  margin: 8px 0 0;
+  color: #e2e6eb;
+  white-space: pre-wrap;
+}
+
 @media (max-width: 1100px) {
   .setup-grid,
   .review-workspace {
@@ -838,7 +960,9 @@ a {
   .diff-viewer-header,
   .line-comment-meta,
   .line-comment-actions,
-  .selection-banner {
+  .selection-banner,
+  .comments-sheet-group-header,
+  .comments-sheet-header-row {
     flex-direction: column;
     align-items: flex-start;
   }

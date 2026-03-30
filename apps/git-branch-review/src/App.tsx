@@ -1,10 +1,9 @@
 import {
-  FormEvent,
+  type FormEvent,
   useEffect,
   useMemo,
   useState,
 } from "react";
-import { ArrowLeftIcon } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -12,77 +11,33 @@ import {
   trimPatchContext,
   type FileDiffMetadata,
 } from "@pierre/diffs";
-import {
-  SidebarInset,
-  SidebarProvider,
-  SidebarTrigger,
-} from "@/components/ui/sidebar"
-import { AppSidebar, type ReviewSidebarFile } from "./components/app-sidebar";
-import { SelectedFileDiff } from "./components/selected-file-diff";
 import "./App.css";
-
-type RepoContext = {
-  cwd: string;
-  repoRoot: string;
-  currentBranch: string;
-  branches: string[];
-};
-
-type DiffSummary = {
-  filesChanged: number;
-  insertions: number;
-  deletions: number;
-};
-
-type RecentComparison = {
-  repoRoot: string;
-  base: string;
-  target: string;
-  timestamp: number;
-};
-
-type DiffResult = {
-  base: string;
-  target: string;
-  diff: string;
-  comment: string;
-  summary: DiffSummary;
-};
-
-type StoredLineComment = {
-  id: string;
-  fileKey: string;
-  fileLabel: string;
-  side: "additions" | "deletions";
-  startLine: number;
-  endLine: number;
-  body: string;
-};
-
-const RECENT_COMPARISONS_KEY = "git-branch-review-recent-comparisons";
-const DEFAULT_REPO_PATH = "/Users/himanshu/Desktop/adquick/adquick";
-
-function reviewStorageKey(repoRoot: string, base: string, target: string) {
-  return `git-branch-review:${repoRoot}:${base}...${target}`;
-}
-
-function fileReviewKey(file: FileDiffMetadata) {
-  return file.prevName ? `${file.prevName} -> ${file.name}` : file.name;
-}
-
-function fileLabel(file: FileDiffMetadata) {
-  return file.prevName ? `${file.prevName} → ${file.name}` : file.name;
-}
-
-function sanitizeFileSegment(value: string) {
-  return value.replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "") || "review";
-}
-
-function commentStorageKey(repoRoot: string, base: string, target: string) {
-  return `git-branch-review-comments:${repoRoot}:${base}...${target}`;
-}
-
-type AppPage = "setup" | "review";
+import { buildMarkdownReview } from "@/features/review/markdown";
+import { ReviewPage } from "@/features/review/review-page";
+import { SetupPage } from "@/features/review/setup-page";
+import {
+  commentStorageKey,
+  createCommentId,
+  DEFAULT_REPO_PATH,
+  loadRecentComparisons,
+  pushRecentComparison,
+  RECENT_COMPARISONS_KEY,
+  reviewStorageKey,
+  safelyParseLineComments,
+  safelyParseReviewedFiles,
+  sanitizeFileSegment,
+} from "@/features/review/storage";
+import {
+  fileLabel,
+  fileReviewKey,
+  getFileChangeStats,
+  type AppPage,
+  type DiffResult,
+  type GroupedLineComments,
+  type RecentComparison,
+  type RepoContext,
+  type StoredLineComment,
+} from "@/features/review/types";
 
 function App() {
   const [page, setPage] = useState<AppPage>(() =>
@@ -102,10 +57,14 @@ function App() {
   const [commentStateReady, setCommentStateReady] = useState(false);
   const [isLoadingRepo, setIsLoadingRepo] = useState(true);
   const [isComparing, setIsComparing] = useState(false);
+  const [isReloading, setIsReloading] = useState(false);
+  const [includeStash, setIncludeStash] = useState(false);
+  const [includeLocalChanges, setIncludeLocalChanges] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
   const [error, setError] = useState("");
   const [renderError, setRenderError] = useState("");
   const [recentComparisons, setRecentComparisons] = useState<RecentComparison[]>([]);
+  const [isCommentsSheetOpen, setIsCommentsSheetOpen] = useState(false);
 
   useEffect(() => {
     setRecentComparisons(loadRecentComparisons());
@@ -254,7 +213,7 @@ function App() {
 
     const key = reviewStorageKey(repo.repoRoot, diffResult.base, diffResult.target);
     window.localStorage.setItem(key, JSON.stringify(reviewedFiles));
-  }, [diffResult, repo, reviewedFiles]);
+  }, [diffResult, repo, reviewedFiles, reviewStateReady]);
 
   useEffect(() => {
     if (!repo || !diffResult || !commentStateReady) {
@@ -265,20 +224,29 @@ function App() {
     window.localStorage.setItem(key, JSON.stringify(lineComments));
   }, [commentStateReady, diffResult, lineComments, repo]);
 
-  async function runCompare(base: string, target: string, repoPath?: string) {
+  async function runCompare(
+    base: string,
+    target: string,
+    repoPath?: string,
+    withStash = false,
+    withLocalChanges = false,
+    preserveComments = false,
+  ) {
     setError("");
     setRenderError("");
     setDiffResult(null);
     setParsedFiles([]);
     setReviewedFiles([]);
-    setLineComments([]);
     setReviewStateReady(false);
-    setCommentStateReady(false);
+    if (!preserveComments) {
+      setLineComments([]);
+      setCommentStateReady(false);
+    }
 
     const nextBase = base.trim();
     const nextTarget = target.trim();
 
-    if (!nextBase || !nextTarget) {
+    if (!nextBase || (!withLocalChanges && !nextTarget)) {
       setError("Enter both branches before comparing.");
       return;
     }
@@ -290,6 +258,8 @@ function App() {
         base: nextBase,
         target: nextTarget,
         repoPath: repoPath || selectedRepoPath || null,
+        includeStash: withStash,
+        includeWorkingTree: withLocalChanges,
       });
 
       setDiffResult(result);
@@ -298,8 +268,10 @@ function App() {
         const updatedRecent = pushRecentComparison(loadRecentComparisons(), {
           repoRoot: nextRepoRoot,
           base: result.base,
-          target: result.target,
+          target: nextTarget,
           timestamp: Date.now(),
+          includeStash: withStash,
+          includeLocalChanges: withLocalChanges,
         });
         setRecentComparisons(updatedRecent);
         window.localStorage.setItem(
@@ -319,7 +291,14 @@ function App() {
 
   async function handleCompare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    await runCompare(baseBranch, targetBranch, selectedRepoPath || undefined);
+    const effectiveTarget = includeLocalChanges ? repo?.currentBranch || targetBranch : targetBranch;
+    await runCompare(
+      baseBranch,
+      effectiveTarget,
+      selectedRepoPath || undefined,
+      includeStash,
+      includeLocalChanges,
+    );
   }
 
   async function handleRunRecentComparison(entry: RecentComparison) {
@@ -327,7 +306,52 @@ function App() {
     setSelectedRepoPath(entry.repoRoot);
     setBaseBranch(entry.base);
     setTargetBranch(entry.target);
-    await runCompare(entry.base, entry.target, entry.repoRoot);
+    setIncludeStash(Boolean(entry.includeStash));
+    setIncludeLocalChanges(Boolean(entry.includeLocalChanges));
+    await runCompare(
+      entry.base,
+      entry.target,
+      entry.repoRoot,
+      Boolean(entry.includeStash),
+      Boolean(entry.includeLocalChanges),
+    );
+  }
+
+  async function handleReload() {
+    const requestedRepoPath = selectedRepoPath || repo?.repoRoot || DEFAULT_REPO_PATH;
+    setIsReloading(true);
+    setError("");
+
+    try {
+      const context = await invoke<RepoContext>("get_repo_context", { repoPath: requestedRepoPath });
+      const current = context.currentBranch || context.branches[0] || "";
+      const fallbackBase =
+        context.branches.find((branch) => branch !== current) || current;
+
+      setRepo(context);
+      setRepoPathInput(context.repoRoot);
+      setSelectedRepoPath(context.repoRoot);
+
+      const nextBase = baseBranch || fallbackBase;
+      const nextTarget = includeLocalChanges ? current : (targetBranch || current);
+
+      if (diffResult) {
+        await runCompare(
+          nextBase,
+          nextTarget,
+          context.repoRoot,
+          includeStash,
+          includeLocalChanges,
+          true,
+        );
+      }
+    } catch (reloadError) {
+      setError(
+        reloadError instanceof Error ? reloadError.message : "Unable to reload repository state.",
+      );
+    } finally {
+      setIsReloading(false);
+    }
   }
 
   function toggleReviewed(file: FileDiffMetadata) {
@@ -423,7 +447,6 @@ function App() {
     window.location.hash = "/";
   }
 
-  const selectedFile = parsedFiles[selectedFileIndex];
   const totalDiffStats = useMemo(
     () =>
       parsedFiles.reduce(
@@ -437,7 +460,7 @@ function App() {
       ),
     [parsedFiles],
   );
-  const sidebarFiles = useMemo<ReviewSidebarFile[]>(
+  const sidebarFiles = useMemo(
     () =>
       parsedFiles.map((file, index) => {
         const stats = getFileChangeStats(file);
@@ -446,18 +469,39 @@ function App() {
           path: file.name,
           additions: stats.additions,
           deletions: stats.deletions,
+          deleted: file.type === "deleted",
           reviewed: reviewedFiles.includes(fileReviewKey(file)),
           selected: index === selectedFileIndex,
         };
       }),
     [parsedFiles, reviewedFiles, selectedFileIndex],
   );
+  const selectedFile = parsedFiles[selectedFileIndex];
   const selectedFileComments = useMemo(
     () =>
       selectedFile
         ? lineComments.filter((comment) => comment.fileKey === fileReviewKey(selectedFile))
         : [],
     [lineComments, selectedFile],
+  );
+  const groupedLineComments = useMemo<GroupedLineComments[]>(
+    () =>
+      lineComments.reduce<GroupedLineComments[]>((groups, comment) => {
+        const existingGroup = groups.find((group) => group.fileKey === comment.fileKey);
+
+        if (existingGroup) {
+          existingGroup.comments.push(comment);
+          return groups;
+        }
+
+        groups.push({
+          fileKey: comment.fileKey,
+          fileLabel: comment.fileLabel,
+          comments: [comment],
+        });
+        return groups;
+      }, []),
+    [lineComments],
   );
 
   function handleSaveSelectedFileComment(comment: {
@@ -505,427 +549,79 @@ function App() {
     setLineComments((current) => current.filter((comment) => comment.id !== commentId));
   }
 
+  function handleDeleteAllComments() {
+    if (lineComments.length === 0) {
+      return;
+    }
+
+    if (!window.confirm("Delete all comments for this comparison?")) {
+      return;
+    }
+
+    setLineComments([]);
+  }
+
   if (page === "review") {
     return (
-      <main className="review-page">
-        {copyStatus ? <p className="info floating-message">{copyStatus}</p> : null}
-        {error ? <p className="error floating-message">{error}</p> : null}
-
-        {!diffResult ? (
-          <section className="review-empty-state">
-            <p>No diff has been generated yet.</p>
-            <button type="button" className="compare-submit" onClick={handleBackToSetup}>
-              Select repo and branches
-            </button>
-          </section>
-        ) : parsedFiles.length > 0 ? (
-          <SidebarProvider>
-            <AppSidebar
-              baseBranch={diffResult.base}
-              targetBranch={diffResult.target}
-              files={sidebarFiles}
-              onSelectFile={handleSelectFile}
-            />
-            <SidebarInset className="review-sidebar-inset">
-              <div className="review-toolbar">
-                <div className="review-toolbar-main">
-                  <div className="review-toolbar-copy">
-                    <button
-                      type="button"
-                      className="secondary-button review-back-button-inline"
-                      onClick={handleBackToSetup}
-                      aria-label="Back"
-                      title="Back"
-                    >
-                      <ArrowLeftIcon size={16} />
-                    </button>
-                    <span className="review-toolbar-title">
-                      {diffResult.base} → {diffResult.target}
-                    </span>
-                  </div>
-                </div>
-                <div className="review-toolbar-actions">
-                  <div className="review-toolbar-summary">
-                    <span>{reviewedCount}/{parsedFiles.length || 0} reviewed</span>
-                    <span>{parsedFiles.length} files</span>
-                    <span className="review-toolbar-summary-added">
-                      +{totalDiffStats.additions}
-                    </span>
-                    <span className="review-toolbar-summary-removed">
-                      -{totalDiffStats.deletions}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="compare-submit review-generate-button"
-                    onClick={handleDownloadMarkdown}
-                  >
-                    Generate markdown
-                  </button>
-                  <button type="button" className="secondary-button" onClick={handleCopyMarkdown}>
-                    Copy markdown
-                  </button>
-                </div>
-              </div>
-              <section className="diff-viewer-pane">
-                <div className="review-mobile-sidebar-toggle">
-                  <SidebarTrigger className="-ml-1" />
-                </div>
-                {renderError ? <p className="error">{renderError}</p> : null}
-
-                {selectedFile ? (
-                  <>
-                    <div className="diff-viewer-header">
-                      <div className="diff-viewer-file-meta">
-                        <span className="meta-label">
-                          File {selectedFileIndex + 1} of {parsedFiles.length}
-                        </span>
-                      </div>
-                      <div className="diff-viewer-actions">
-                        <button
-                          type="button"
-                          className={`inline-review-toggle ${reviewedFiles.includes(fileReviewKey(selectedFile)) ? "is-reviewed" : ""}`}
-                          onClick={() => toggleReviewed(selectedFile)}
-                        >
-                          {reviewedFiles.includes(fileReviewKey(selectedFile))
-                            ? "Reviewed"
-                            : "Mark reviewed"}
-                        </button>
-                      </div>
-                    </div>
-                    <SelectedFileDiff
-                      file={selectedFile}
-                      comments={selectedFileComments}
-                      onSaveComment={handleSaveSelectedFileComment}
-                      onDeleteComment={handleDeleteSelectedFileComment}
-                    />
-                  </>
-                ) : (
-                  <p className="empty-state">Select a file to inspect its diff.</p>
-                )}
-              </section>
-            </SidebarInset>
-          </SidebarProvider>
-        ) : (
-          <section className="review-empty-state">
-            <p>{diffResult.diff ? "No renderable files were found in this diff." : "No changes found."}</p>
-          </section>
-        )}
-      </main>
+      <ReviewPage
+        diffResult={diffResult}
+        parsedFiles={parsedFiles}
+        selectedFileIndex={selectedFileIndex}
+        reviewedFiles={reviewedFiles}
+        lineComments={lineComments}
+        selectedFileComments={selectedFileComments}
+        groupedLineComments={groupedLineComments}
+        sidebarFiles={sidebarFiles}
+        reviewedCount={reviewedCount}
+        totalDiffStats={totalDiffStats}
+        copyStatus={copyStatus}
+        error={error}
+        renderError={renderError}
+        isCommentsSheetOpen={isCommentsSheetOpen}
+        isReloading={isReloading}
+        onBackToSetup={handleBackToSetup}
+        onSelectFile={handleSelectFile}
+        onToggleReviewed={toggleReviewed}
+        onDeleteComment={handleDeleteSelectedFileComment}
+        onDeleteAllComments={handleDeleteAllComments}
+        onSaveComment={handleSaveSelectedFileComment}
+        onSetCommentsSheetOpen={setIsCommentsSheetOpen}
+        onReload={handleReload}
+        onDownloadMarkdown={handleDownloadMarkdown}
+        onCopyMarkdown={handleCopyMarkdown}
+      />
     );
   }
 
   return (
-    <main className="min-h-screen bg-sidebar px-4 py-6 text-sidebar-foreground sm:px-6 sm:py-10">
-      <div className="mx-auto flex min-h-[calc(100vh-5rem)] max-w-7xl items-center justify-center">
-        <section className="w-full max-w-2xl">
-          <div className="space-y-5">
-            <div className="rounded-[24px] border border-sidebar-border bg-sidebar-accent p-5">
-              <div className="mb-4 flex items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-lg font-semibold text-sidebar-foreground">Repository</h2>
-                  <p className="text-sm text-sidebar-foreground/60">
-                    Select the repo you want to review.
-                  </p>
-                </div>
-                {isLoadingRepo ? <span className="badge">Loading…</span> : null}
-              </div>
-
-              <div className="repo-picker">
-                <label>
-                  <span>Repository path</span>
-                  <input
-                    value={repoPathInput}
-                    onChange={(event) => setRepoPathInput(event.currentTarget.value)}
-                    placeholder="/path/to/repository"
-                  />
-                </label>
-                <button type="button" className="secondary-button" onClick={handleUseRepo}>
-                  Use repo
-                </button>
-                <button type="button" className="secondary-button" onClick={handlePickRepo}>
-                  Browse
-                </button>
-              </div>
-              <div className="homepage-repository-divider" aria-hidden="true" />
-
-            </div>
-
-            <div className="rounded-[24px] border border-sidebar-border bg-sidebar-accent p-5">
-              <div className="mb-4">
-                <h2 className="text-lg font-semibold text-sidebar-foreground">Branches</h2>
-                <p className="text-sm text-sidebar-foreground/60">
-                  Choose the two branches to compare.
-                </p>
-              </div>
-
-              <form className="compare-form" onSubmit={handleCompare}>
-                <label>
-                  <span>Base branch</span>
-                  <input
-                    list="branch-options"
-                    value={baseBranch}
-                    onChange={(event) => setBaseBranch(event.currentTarget.value)}
-                    placeholder="main"
-                  />
-                </label>
-
-                <label>
-                  <span>Target branch</span>
-                  <input
-                    list="branch-options"
-                    value={targetBranch}
-                    onChange={(event) => setTargetBranch(event.currentTarget.value)}
-                    placeholder={repo?.currentBranch || "feature/my-change"}
-                  />
-                </label>
-
-                <button type="submit" disabled={isComparing || isLoadingRepo}>
-                  {isComparing ? "Comparing..." : "Open review"}
-                </button>
-
-                <datalist id="branch-options">
-                  {repo?.branches.map((branch) => (
-                    <option key={branch} value={branch} />
-                  ))}
-                </datalist>
-              </form>
-
-              {error ? <p className="error">{error}</p> : null}
-
-              {diffResult ? (
-                <div className="setup-ready-bar">
-                  <p className="info">A diff is ready. Open the dedicated review page.</p>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => (window.location.hash = "/review")}
-                  >
-                    Go to review
-                  </button>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="rounded-[24px] border border-sidebar-border bg-sidebar-accent p-5">
-              <div className="mb-4">
-                <h2 className="text-lg font-semibold text-sidebar-foreground">Recent comparisons</h2>
-                <p className="text-sm text-sidebar-foreground/60">
-                  Reopen a saved branch pair.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                {recentComparisons.length > 0 ? (
-                  recentComparisons.map((entry) => (
-                    <button
-                      key={`${entry.repoRoot}:${entry.base}:${entry.target}`}
-                      type="button"
-                      className="flex w-full flex-col items-start gap-2 rounded-[22px] border border-sidebar-border bg-sidebar px-4 py-4 text-left transition hover:border-sidebar-primary/40 hover:bg-sidebar-accent"
-                      onClick={() => void handleRunRecentComparison(entry)}
-                    >
-                      <div className="flex w-full items-center justify-between gap-4">
-                        <span className="text-sm font-medium text-sidebar-foreground">
-                          {entry.base} to {entry.target}
-                        </span>
-                        <span className="text-xs text-sidebar-foreground/50">
-                          {new Date(entry.timestamp).toLocaleDateString()}
-                        </span>
-                      </div>
-                      <span className="truncate text-xs text-sidebar-foreground/55">
-                        {entry.repoRoot}
-                      </span>
-                    </button>
-                  ))
-                ) : (
-                  <div className="rounded-[22px] border border-dashed border-sidebar-border bg-sidebar px-4 py-6 text-sm text-sidebar-foreground/55">
-                    No previous comparisons yet.
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </section>
-      </div>
-    </main>
+    <SetupPage
+      repo={repo}
+      repoPathInput={repoPathInput}
+      baseBranch={baseBranch}
+      targetBranch={targetBranch}
+      includeStash={includeStash}
+      includeLocalChanges={includeLocalChanges}
+      diffResult={diffResult}
+      error={error}
+      recentComparisons={recentComparisons}
+      isLoadingRepo={isLoadingRepo}
+      isComparing={isComparing}
+      isReloading={isReloading}
+      onRepoPathInputChange={setRepoPathInput}
+      onBaseBranchChange={setBaseBranch}
+      onTargetBranchChange={setTargetBranch}
+      onIncludeStashChange={setIncludeStash}
+      onIncludeLocalChangesChange={setIncludeLocalChanges}
+      onUseRepo={handleUseRepo}
+      onPickRepo={handlePickRepo}
+      onReload={handleReload}
+      onCompare={handleCompare}
+      onOpenReview={() => {
+        window.location.hash = "/review";
+      }}
+      onRunRecentComparison={handleRunRecentComparison}
+    />
   );
-}
-
-function getFileChangeStats(file: FileDiffMetadata) {
-  let additions = 0;
-  let deletions = 0;
-
-  for (const hunk of file.hunks) {
-    additions += hunk.additionLines;
-    deletions += hunk.deletionLines;
-  }
-
-  return { additions, deletions };
-}
-
-function createCommentId() {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-
-  return `comment-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function safelyParseReviewedFiles(value: string) {
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function safelyParseLineComments(value: string) {
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed)
-      ? parsed.filter(
-          (entry): entry is StoredLineComment =>
-            typeof entry?.id === "string" &&
-            typeof entry?.fileKey === "string" &&
-            typeof entry?.fileLabel === "string" &&
-            (entry?.side === "additions" || entry?.side === "deletions") &&
-            typeof entry?.startLine === "number" &&
-            typeof entry?.endLine === "number" &&
-            typeof entry?.body === "string",
-        )
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadRecentComparisons() {
-  const saved = window.localStorage.getItem(RECENT_COMPARISONS_KEY);
-  if (!saved) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(saved);
-    return Array.isArray(parsed)
-      ? parsed.filter(
-          (entry): entry is RecentComparison =>
-            typeof entry?.repoRoot === "string" &&
-            typeof entry?.base === "string" &&
-            typeof entry?.target === "string" &&
-            typeof entry?.timestamp === "number",
-        )
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-function pushRecentComparison(
-  current: RecentComparison[],
-  nextEntry: RecentComparison,
-) {
-  return [
-    nextEntry,
-    ...current.filter(
-      (entry) =>
-        !(
-          entry.repoRoot === nextEntry.repoRoot &&
-          entry.base === nextEntry.base &&
-          entry.target === nextEntry.target
-        ),
-    ),
-  ].slice(0, 8);
-}
-
-function buildMarkdownReview({
-  pagePath,
-  repoRoot,
-  base,
-  target,
-  summary,
-  files,
-  lineComments,
-}: {
-  pagePath: string;
-  repoRoot: string;
-  base: string;
-  target: string;
-  summary: DiffSummary;
-  files: FileDiffMetadata[];
-  lineComments: StoredLineComment[];
-}) {
-  const lines = [
-    `## Page Feedback: ${pagePath}`,
-    "",
-    `### Title: Branch review for ${target} vs ${base}`,
-    `### Description: Inline review notes for \`${repoRoot}\` across ${summary.filesChanged} changed file${summary.filesChanged === 1 ? "" : "s"} (${summary.insertions} additions, ${summary.deletions} deletions).`,
-    "",
-    `- Repository: \`${repoRoot}\``,
-    `- Generated: ${new Date().toLocaleString()}`,
-    `- Base branch: \`${base}\``,
-    `- Target branch: \`${target}\``,
-    "",
-    "## Inline Comments",
-    "",
-  ];
-
-  if (lineComments.length === 0) {
-    lines.push("- No inline comments.");
-    return lines.join("\n");
-  }
-
-  for (const file of files) {
-    const comments = lineComments
-      .filter((entry) => entry.fileKey === fileReviewKey(file))
-      .sort((left, right) => {
-        if (left.startLine !== right.startLine) {
-          return left.startLine - right.startLine;
-        }
-
-        if (left.endLine !== right.endLine) {
-          return left.endLine - right.endLine;
-        }
-
-        if (left.side !== right.side) {
-          return left.side.localeCompare(right.side);
-        }
-
-        return left.id.localeCompare(right.id);
-      });
-
-    if (comments.length === 0) {
-      continue;
-    }
-
-    lines.push(`### \`${fileLabel(file)}\``, "");
-
-    for (const entry of comments) {
-      const marker = formatRangeLabel(entry);
-      lines.push(`- Title: \`${fileLabel(file)}\` at \`${marker}\``);
-      lines.push(`- Description: ${toInlineMarkdown(entry.body)}`);
-    }
-
-    lines.push("");
-  }
-
-  return lines.join("\n");
-}
-
-function toInlineMarkdown(value: string) {
-  return value.replace(/\s+/g, " ").trim();
-}
-
-function formatRangeLabel(
-  comment: Pick<StoredLineComment, "side" | "startLine" | "endLine">,
-) {
-  const prefix = comment.side === "additions" ? "+" : "-";
-  if (comment.startLine === comment.endLine) {
-    return `${prefix}${comment.startLine}`;
-  }
-
-  return `${prefix}${comment.startLine}-${prefix}${comment.endLine}`;
 }
 
 export default App;

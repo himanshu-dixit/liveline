@@ -55,31 +55,86 @@ fn get_repo_context(repo_path: Option<String>) -> Result<RepoContext, String> {
 }
 
 #[tauri::command]
-fn compare_branches(base: &str, target: &str, repo_path: Option<String>) -> Result<DiffResult, String> {
+fn compare_branches(
+    base: &str,
+    target: &str,
+    repo_path: Option<String>,
+    include_stash: Option<bool>,
+    include_working_tree: Option<bool>,
+) -> Result<DiffResult, String> {
     let cwd = resolve_requested_path(repo_path)?;
     let repo_root = resolve_repo_root(&cwd)?;
     let base = base.trim();
     let target = target.trim();
+    let include_stash = include_stash.unwrap_or(false);
+    let include_working_tree = include_working_tree.unwrap_or(false);
 
-    if base.is_empty() || target.is_empty() {
+    if base.is_empty() || (!include_working_tree && target.is_empty()) {
         return Err("Both branches are required.".to_string());
     }
 
     verify_ref(&repo_root, base)?;
-    verify_ref(&repo_root, target)?;
+    let current_branch = run_git(&repo_root, &["branch", "--show-current"])?
+        .trim()
+        .to_string();
 
-    let range = format!("{base}...{target}");
-    let diff = run_git(
-        &repo_root,
-        &["diff", "--find-renames", "--find-copies", &range],
-    )?;
-    let numstat = run_git(&repo_root, &["diff", "--numstat", &range])?;
+    let (mut diff, mut numstat, mut target_label) = if include_working_tree {
+        let branch_label = if current_branch.is_empty() {
+            "working tree".to_string()
+        } else {
+            current_branch.clone()
+        };
+
+        (
+            run_git(&repo_root, &["diff", "--find-renames", "--find-copies", base])?,
+            run_git(&repo_root, &["diff", "--numstat", base])?,
+            format!("{branch_label} + local changes"),
+        )
+    } else {
+        verify_ref(&repo_root, target)?;
+        let range = format!("{base}...{target}");
+        (
+            run_git(
+                &repo_root,
+                &["diff", "--find-renames", "--find-copies", &range],
+            )?,
+            run_git(&repo_root, &["diff", "--numstat", &range])?,
+            target.to_string(),
+        )
+    };
+
+    if include_stash {
+        verify_stash_exists(&repo_root)?;
+
+        let stash_diff = run_git(
+            &repo_root,
+            &["stash", "show", "-p", "--find-renames", "--find-copies", "stash@{0}"],
+        )?;
+        let stash_numstat = run_git(&repo_root, &["stash", "show", "--numstat", "stash@{0}"])?;
+
+        if !stash_diff.trim().is_empty() {
+            if !diff.trim().is_empty() && !diff.ends_with('\n') {
+                diff.push('\n');
+            }
+            diff.push_str(&stash_diff);
+        }
+
+        if !stash_numstat.trim().is_empty() {
+            if !numstat.trim().is_empty() && !numstat.ends_with('\n') {
+                numstat.push('\n');
+            }
+            numstat.push_str(&stash_numstat);
+        }
+
+        target_label = format!("{target_label} + stash");
+    }
+
     let summary = summarize_numstat(&numstat);
-    let comment = build_comment(base, target, &summary, &numstat);
+    let comment = build_comment(base, &target_label, &summary, &numstat);
 
     Ok(DiffResult {
         base: base.to_string(),
-        target: target.to_string(),
+        target: target_label,
         diff,
         comment,
         summary,
@@ -129,6 +184,11 @@ fn list_branches(repo_root: &Path) -> Result<Vec<String>, String> {
 
 fn verify_ref(repo_root: &Path, git_ref: &str) -> Result<(), String> {
     run_git(repo_root, &["rev-parse", "--verify", git_ref])?;
+    Ok(())
+}
+
+fn verify_stash_exists(repo_root: &Path) -> Result<(), String> {
+    run_git(repo_root, &["rev-parse", "--verify", "stash@{0}"])?;
     Ok(())
 }
 

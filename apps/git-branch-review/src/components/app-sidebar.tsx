@@ -37,6 +37,7 @@ export type ReviewSidebarFile = {
   path: string
   additions: number
   deletions: number
+  deleted: boolean
   reviewed: boolean
   selected: boolean
 }
@@ -303,6 +304,11 @@ export function AppSidebar({
                     </span>
                   </SidebarMenuButton>
                   <SidebarMenuBadge className="right-2 h-auto min-w-0 gap-1.5 px-0 text-[11px]">
+                    {file.deleted ? (
+                      <span className="rounded border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.14em] text-rose-300">
+                        Deleted
+                      </span>
+                    ) : null}
                     <span className="text-emerald-400">+{file.additions}</span>
                     <span className="text-rose-400">-{file.deletions}</span>
                   </SidebarMenuBadge>
